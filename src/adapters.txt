@@ -1,0 +1,67 @@
+# Adapters and primers that fqzip knows: one per line, a name, a tab, the
+# sequence. Lines that start with # and empty lines are skipped.
+#
+# fqzip looks for the first 12 bases of every sequence here, and of its
+# reverse complement, in the first reads of the input (see adapters.rs). An
+# adapter that the reads do not hold is never used, so a sequence too many
+# does no harm, and one can be added at any time: an archive stores what was
+# cut off a read, not which adapter was found, so reading an archive does not
+# need this list.
+#
+# Collected from the lists that come with fastp (knownadapters.h), BBMap
+# (resources/adapters.fa), Trimmomatic (adapters/*.fa) and FastQC
+# (adapter_list.txt). Only the first 12 bases of a sequence and the last 12
+# count here, so a sequence that begins and ends like ones above it adds
+# nothing and is left out (the same adapter with another index in its
+# middle, or under another name): of the 249 sequences of those lists these
+# 44 give every 12 bases that all of them give. Most are Illumina
+# oligonucleotide sequences, (c) Illumina, Inc.; the others are named after
+# their maker.
+
+Illumina TruSeq Adapter Read 1	AGATCGGAAGAGCACACGTCTGAACTCCAGTCA
+Illumina TruSeq Adapter Read 2	AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT
+Illumina Small RNA Adapter Read 2	GATCGTCGGACTGTAGAACTCTGAACGTGTAGA
+Illumina DpnII expression PCR Primer 2	AATGATACGGCGACCACCGACAGGTTCAGAGTTCTACAGTCCGA
+pcr_dimer	AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCTAGATCGGAAGAGCGGTTCAGCAGGAATGCCGAGACCGATCTCGTATGCCGTCTTCTGCTTG
+PE2_rc	AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC
+TruSeq2_PE_r	AGATCGGAAGAGCGGTTCAGCAGGAATGCCGAG
+PhiX_read1_adapter	AGATCGGAAGAGCGGTTCAGCAGGAATGCCGAGACCGATCTCGTATGCCGTCTTCTGCTTGAAA
+PE1_rc	AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGTA
+RNA PCR Primer, Index 35	CAAGCAGAAGACGGCATACGAGATAAAATGGTGACTGGAGTTCCTTGGCACCCGAGAATTCCA
+Illumina PCR Primer Index 10	CAAGCAGAAGACGGCATACGAGATAAGCTAGTGACTGGAGTTC
+ABI Solid3 Adapter B	CCACTACGCCTCCGCTTTCCTCTCTATGGGCAGTCGGTGAT
+Illumina NlaIII expression Sequencing Primer	CCGACAGGTTCAGAGTTCTACAGTCCGACATG
+I7_Primer_Nextera_XT_and_Nextera_Enrichment_N711	CCGAGCCCACGAGACAAGAGGCAATCTCGTATGCCGTCTTCTGCTTG
+Illumina DpnII expression Sequencing Primer	CGACAGGTTCAGAGTTCTACAGTCCGACGATC
+Illumina Paired End Sequencing Primer 2	CGGTCTCGGCATTCCTGCTGAACCGCTCTTCCGATCT
+Clontech Universal Primer Mix Long	CTAATACGACTCACTATAGGGCAAGCAGTGGTATCAACGCAGAGT
+I7_Adapter_Nextera_No_Barcode	CTGAGCGGGCTGGCAAGGCAGACCGATCTCGTATGCCGTCTTCTGCTTG
+I5_Adapter_Nextera	CTGATGGCGCGAGGGAGGCGTGTAGATCTCGGTGGTCGCCGTATCATT
+ABI Solid3 Adapter A	CTGCCCCGGGTTCCTCATTCTCTCAGCAGCATG
+I7_Nextera_Transposase_1	CTGTCTCTTATACACATCTCCGAGCCCACGAGAC
+I7_Nextera_Transposase_2	CTGTCTCTTATACACATCTCTGAGCGGGCTGGCAAGGC
+I5_Nextera_Transposase_2	CTGTCTCTTATACACATCTCTGATGGCGCGAGGGAGGC
+I5_Nextera_Transposase_1	CTGTCTCTTATACACATCTGACGCTGCCGACGA
+I5_Primer_Nextera_XT_Index_Kit_v2_S516	GACGCTGCCGACGAACTCTAGGGTGTAGATCTCGGTGGTCGCCGTATCATT
+Nextera_LMP_Read1_External_Adapter	GATCGGAAGAGCACACGTCTGAACTCCAGTCAC
+FlowCell1	TTTTTTTTTTAATGATACGGCGACCACCGAGATCTACAC
+FlowCell2	TTTTTTTTTTCAAGCAGAAGACGGCATACGA
+MGI/BGI adapter (forward)	AAGTCGGAGGCCAAGCGGTCTTAGGAAGACAA
+MGI/BGI adapter (reverse)	AAGTCGGATCGTAGCCATGTCGTTCTGTGAGCCAAGGAGTTG
+QIASeq miRNA adapter	AACTGTAGGCACCATCAAT
+RNA_Adapter_(RA5)_part_#_15013205	GATCGTCGGACTGTAGAACTCTGAAC
+RNA_Adapter_(RA3)_part_#_15013207	CCTTGGCACCCGAGAATTCCA
+Stop_Oligo_(STP)_8	CCACGGGAACGTGGTGGAATTC
+RNA_RT_Primer_(RTP)_part_#_15013981	TGGAATTCTCGGGTGCCAAGGC
+Bisulfite_R1	AGATCGGAAGAGCACACGTCTGAAC
+Bisulfite_R2	AGATCGGAAGAGCGTCGTGTAGGGA
+Illumina Small RNA v1.5 3p Adapter	ATCTCGTATGCCGTCTTCTGCTTG
+Illumina 3p RNA Adapter	TCGTATGCCGTCTTCTGCTTGT
+PrefixNX/1	AGATGTGTATAAGAGACAG
+Illumina Universal Adapter	AGATCGGAAGAG
+Illumina Small RNA 3' Adapter	TGGAATTCTCGG
+Illumina Small RNA 5' Adapter	GATCGTCGGACT
+Nextera Transposase Sequence	CTGTCTCTTATA
+
+# Added here.
+Ion Torrent A adapter	CCATCTCATCCCTGCGTGTCTCCGACTCAG

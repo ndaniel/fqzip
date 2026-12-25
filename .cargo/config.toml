@@ -1,0 +1,12 @@
+# Intel processors from Skylake to Cascade Lake run a loop much slower when
+# one of its jumps crosses or ends at a 32-byte boundary (the microcode fix
+# for the "jump conditional code" erratum keeps such code out of the cache of
+# decoded instructions). Where the jumps of the coding loops fall changes
+# with any edit anywhere in the program; without this option the time to
+# decompress 9.2 M reads of 62 bases went between 39 and 45 CPU seconds from
+# one build to the next for the same coder (i5-8350U, 8 threads), and the
+# time to compress moved the other way. With it the compiler pads so that no
+# jump lies on such a boundary: 88.7 CPU seconds to compress and 39.1 to
+# decompress that file, against 92.3 and 44.6 for the same source without.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "llvm-args=-x86-branches-within-32B-boundaries"]

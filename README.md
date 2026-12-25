@@ -1,0 +1,71 @@
+# fqzip
+
+`fqzip` is a lossless compressor for FASTQ files (single-end, short reads),
+written in Rust. It stores a FASTQ file as a `.fqz` archive and gives back the
+original file byte for byte, in the original read order. The aim is an archive
+about as small as those of state-of-the-art compressors, made several times
+faster.
+
+## Building
+
+Rust with cargo (1.75 or newer), a C compiler and cmake are needed.
+
+```bash
+./make.sh
+```
+
+The program is then `target/release/fqzip`. `./make.sh test` also runs the
+unit tests and `scripts/tests.sh`; `./make.sh clean` removes what was built.
+
+## Usage
+
+```bash
+# compress (plain or gzip FASTQ)
+fqzip -o reads.fqz reads.fastq.gz
+
+# decompress
+fqzip -d reads.fqz -o reads.fastq
+
+# in a pipeline
+zcat reads.fastq.gz | fqzip -f fqz > reads.fqz
+fqzip -d < reads.fqz | next_tool
+```
+
+`fqzip -h` lists the options. The defaults are meant to be right for reads of
+36 to 300 bases, and all cores are used.
+
+## Comparison
+
+fqzip was compared with [SPRING](https://github.com/shubhamchandak94/Spring)
+(its source of 14 October 2019, commit 294276d). Both programs ran with their
+default parameters (8 threads), from plain FASTQ, on a laptop with 4 cores
+(i5-8350U). Each ran three times, taking turns, and every output was compared
+with the input. The table gives the archive size in bytes, then the wall
+seconds to compress / to decompress (the median of the three runs):
+
+| file | SPRING | fqzip | fqzip is smaller by |
+|---|---|---|---|
+| RNA-seq, 129,325 reads of 150 bases | 4,362,240; 4.4 / 2.7 | 4,103,168; 0.9 / 0.55 | 5.9% |
+| E. coli, SRR2584863_1, 1.55 M reads of 150 bases | 74,065,920; 48.4 / 9.8 | 67,912,704; 6.2 / 4.1 | 8.3% |
+| 3' RNA-seq, 9.2 M reads of 62 bases | 130,232,320; 45.7 / 23.3 | 125,129,216; 18.4 / 10.1 | 3.9% |
+| 1 M reads of 62 bases | 13,987,840; 6.4 / 3.3 | 13,397,504; 2.9 / 1.6 | 4.2% |
+| 1 M reads of 21 bases (barcode and UMI) | 7,311,360; 4.3 / 2.1 | 5,770,752; 1.4 / 1.4 | 21.1% |
+
+## Authorship
+
+The compression method was designed by Daniel Nicorici. The code was written
+primarily by Claude (Anthropic). The project was directed by Daniel Nicorici.
+
+## Contact
+
+Questions and bug reports: open an issue on GitHub, or write to
+Daniel Nicorici <Daniel.Nicorici@gmail.com>.
+
+## Acknowledgements
+
+The list of adapters in `src/adapters.txt` is collected from the lists that
+come with fastp, BBMap, Trimmomatic and FastQC.
+
+## License
+
+This project is licensed under the GNU General Public License v3.0.

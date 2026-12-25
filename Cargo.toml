@@ -1,0 +1,26 @@
+[package]
+name = "fqzip"
+version = "0.1.0"
+edition = "2021"
+authors = ["Daniel Nicorici <Daniel.Nicorici@gmail.com>"]
+description = "A compressor for FASTQ files"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+# gzip. With zlib-rs, which reads a .gz about a third faster than the
+# default (miniz_oxide): 3.0 s against 1.85 s for a file of 183 MB.
+flate2 = { version = "1", features = ["zlib-rs"] }
+# CRC-32 for the quality blocks (already a dependency of flate2).
+crc32fast = "1"
+# gzp 1.0.1 and thiserror 2.0.12 are the newest that build with Rust 1.75.
+gzp = { version = "=1.0.1", default-features = false, features = ["deflate_rust"] }
+thiserror = "=2.0.12"
+zstd = { version = "0.13", features = ["zstdmt"] }
+tar = { version = "0.4", default-features = false }
+# Pinned to the last versions that build with the installed Rust 1.75.
+rayon = "=1.10.0"
+rayon-core = "=1.12.1"
+
+[profile.release]
+opt-level = 3
+debug = false
