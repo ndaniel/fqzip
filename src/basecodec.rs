@@ -10,17 +10,18 @@
 //! `decode(&[u8]) -> io::Result<Vec<u8>>`.
 //!
 //! Key speed and cache optimizations over that slower model:
-//!   1. Independent parallel blocks of `BLOCK` (16 MiB) of whole lines so all
-//!      CPU cores run in parallel on both encode and decode while remaining
-//!      strictly deterministic across thread counts.
+//!   1. Independent parallel blocks of whole lines (`BLOCK`, 64 MiB, unless
+//!      `set_block` gave another size) so all CPU cores run in parallel on
+//!      both encode and decode while remaining strictly deterministic
+//!      across thread counts.
 //!   2. Line lengths stored per block as varints compressed with zstd instead
 //!      of coding a per-byte "is base?" binary decision on every base (-33%
 //!      range coder calls on ACGT contigs). Any non-ACGT bytes (e.g. N or
 //!      lowercase) are stored in a compact zstd side-stream of (delta, byte)
 //!      pairs so the ACGT hot loop stays branch-free and general.
 //!   3. Bidirectional (forward + reverse-complement), mismatch-tolerant match
-//!      model (`MATCH = 12`, `AHEAD = 4`) with 32-bit hash tags and 4-base-ahead
-//!      prefetching into `places`, plus fast `u64` 16-base verification. While
+//!      model (`MATCH = 14`, `AHEAD = 4`) with 32-bit hash tags and 4-base-ahead
+//!      prefetching into `places`, plus fast 18-base verification. While
 //!      following a match, each matching base costs one binary decision and zero
 //!      context-table lookups or mixer math.
 //!   4. Cache-sized context models when no match is active:
@@ -39,7 +40,7 @@
 //!      same stream, and every block carries a CRC-32 of its original text.
 //!
 //! Layout (integers little-endian):
-//!   u8   format version (2; in 1 the bases before a line were taken as A)
+//!   u8   format version (3; in 2 a place was found by 12 bases, not 14)
 //!   u64  number of blocks
 //!   per block header (44 bytes):
 //!     u64  lines
@@ -54,7 +55,7 @@ use std::io;
 
 use rayon::prelude::*;
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 /// The bases that are taken to come before the first base of a line, where
 /// the two context models look back: ACGT, again and again. They were all A
 /// (version 1 of the format), so every line began in the contexts of a run
@@ -62,9 +63,35 @@ const VERSION: u8 = 2;
 /// coded contigs of four files 0.05% to 0.6% smaller.)
 const LINE_START: u64 = 0x1B1B_1B1B_1B1B_1B1B;
 /// Target bytes of text per independent parallel block (whole lines).
-const BLOCK: usize = 16 << 20;
-/// Hash seed k-mer length for the bidirectional match model.
-const MATCH: usize = 12;
+/// A stretch is only found again inside its block, so a larger block finds
+/// more: with 64 MiB in place of 16 MiB the archive of 12.3 M reads of 150
+/// bases is 1.5% smaller, that of 33.4 M reads of cDNA 0.7%, and that of
+/// 2.85 M reads of 301 bases 6.4%. A text of several blocks still keeps the
+/// cores busy; one block is coded by one thread. (32 MiB against 64, seven
+/// files: the archive 0.13% to 2.39% larger and no faster.)
+/// 128 MiB for 64 is smaller still, and takes less CPU time (more bases
+/// follow a match), but the clock gains only while there are blocks
+/// enough for the cores: the archive of 2.85 M reads of 301 bases (559 MiB
+/// of contigs, 5 blocks) 1.17% smaller, 35.2 s for 37.1 s to compress;
+/// 33.4 M reads of cDNA (735 MiB) 0.37% smaller, 97.3 s for 99.7 s; but
+/// 11.7 M reads of cDNA (171 MiB, 2 blocks) 0.79% smaller, 6% slower to
+/// compress and 10% to decompress; 12.3 M reads of 150 bases (392 MiB)
+/// 0.82% smaller and 11% slower to decompress. With 256 MiB nearly every
+/// file is slower on the clock.
+pub const BLOCK: usize = 64 << 20;
+/// The block for reads of single-cell cDNA, unless one is asked for.
+pub const CDNA_BLOCK: usize = 128 << 20;
+/// Hash seed k-mer length for the bidirectional match model. 14 and not 12:
+/// a place is followed only after `MATCH + AHEAD` bases agree, and with 18
+/// for 16 fewer places are followed that soon go wrong. Smaller and no
+/// slower on six large files (archive; seconds to compress and to
+/// decompress, 12 then 14): 2.85 M reads of 301 bases -0.13%, 19.4 and
+/// 19.1, 12.1 and 11.2; their mates -0.57%, 35.4 and 33.5, 23.0 and 21.3;
+/// 12.3 M reads of 150 bases -0.32%, 49.5 and 48.0, 23.2 and 21.4; cDNA
+/// reads of 90 and 91 bases -0.17% and -0.14%; 9.2 M reads of 62 bases
+/// -0.09%. A small file loses a little: 129,325 reads of 150 bases +0.02%.
+/// (8: +23%, 10: +12%, 16: +0.3%, 20: +1.2% on the mates, against 14.)
+const MATCH: usize = 14;
 /// Prefetch lead distance (power of 2) for the match hash table.
 const AHEAD: usize = 4;
 /// Wrong guesses in the last 16 bases that terminate a match.
@@ -75,8 +102,9 @@ const ORD1: u32 = 7;
 const ORD2: u32 = 12;
 /// Max log2 slots of the tagged Order-12 table (2^19 * 4 B = 2 MiB).
 const T2_MAX_BITS: u32 = 19;
-/// Max log2 entries of the match `places` table (2^21 * 8 B = 16 MiB).
-const PLACE_MAX_BITS: u32 = 21;
+/// Max log2 entries of the match `places` table (2^23 * 8 B = 64 MiB), a
+/// quarter of the bases of a full block, as it was for blocks of 16 MiB.
+const PLACE_MAX_BITS: u32 = 23;
 /// Bit flag marking the first base of a line in the compact base array.
 const FIRST: u8 = 4;
 /// Upper 32 bits of a `places` entry hold the hash verification tag.
@@ -394,6 +422,13 @@ unsafe fn eq_bases_16(a: *const u8, b: *const u8) -> bool {
     (((a0 ^ b0) | (a1 ^ b1)) & 0x0303_0303_0303_0303) == 0
 }
 
+/// Compare `MATCH + AHEAD` = 18 bases.
+#[inline(always)]
+unsafe fn eq_seed(a: *const u8, b: *const u8) -> bool {
+    const _: () = assert!(MATCH + AHEAD == 18);
+    eq_bases_16(a, b) && (((a.add(16) as *const u16).read_unaligned() ^ (b.add(16) as *const u16).read_unaligned()) & 0x0303) == 0
+}
+
 /// Check that none of 5 consecutive bytes has `FIRST` set.
 #[inline(always)]
 unsafe fn no_first_5(a: *const u8) -> bool {
@@ -470,7 +505,7 @@ fn run_block<C: Coder>(b: &mut [u8], coder: &mut C) {
                     if q >= MATCH && q < p {
                         // SAFETY: `q >= MATCH`, `p >= MATCH`, `q + AHEAD < i < n`, and `p + AHEAD == i < n`.
                         unsafe {
-                            if eq_bases_16(bptr.add(q - MATCH), bptr.add(p - MATCH)) {
+                            if eq_seed(bptr.add(q - MATCH), bptr.add(p - MATCH)) {
                                 if no_first_5(bptr.add(q)) && !(live && !back && at == q + AHEAD) {
                                     (live, at, back, streak, past, wrongs) =
                                         (true, q + AHEAD, false, MATCH + AHEAD, 0, 0);
@@ -877,9 +912,17 @@ fn decode_block(
     Ok(())
 }
 
+/// The bytes of text in a block that `encode` works with.
+static BLOCK_SET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(BLOCK);
+
+/// Have `encode` work with blocks of this many bytes of text.
+pub fn set_block(block: usize) {
+    BLOCK_SET.store(block, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Encode the contigs: `text` holds them one per line, each with its '\n'.
 pub fn encode(text: &[u8]) -> Vec<u8> {
-    encode_with_block(text, BLOCK)
+    encode_with_block(text, BLOCK_SET.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 fn encode_with_block(text: &[u8], block: usize) -> Vec<u8> {

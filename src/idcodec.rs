@@ -27,8 +27,16 @@
 //! base. So a text column that changes in most lines is given to that coder,
 //! if the result is smaller than what zstd makes of it.
 //!
+//! The coordinates of a patterned flow cell take few of the values of their
+//! range: on a NovaSeq x has about 3,540 values up to 33,000 and y 2,304 up
+//! to 37,000. Such a column is stored as the rank of every number among the
+//! numbers that occur in it (or as differences of ranks), followed by the
+//! list of those numbers. On whole files with such names the IDs become
+//! 22% to 24% smaller; columns of other names are left as they are.
+//!
 //! Layout of the encoded buffer (varint = unsigned LEB128):
-//!   byte    format version: 1, or 2 if some column uses the short-read coder
+//!   byte    format version: 3 if some column holds ranks; or else 2 if some
+//!           column uses the short-read coder; or else 1
 //!   varint  number of lines
 //!   nums    tokens per line, in planes of width 1 or more: so every line
 //!           takes a byte of the buffer at least, and a damaged number of
@@ -36,9 +44,13 @@
 //!   varint  number of columns
 //!   per column:
 //!     byte      flags. 1: numbers are stored as differences where possible;
-//!               2 (version 2 only): the texts went through the short-read coder
+//!               2 (not in version 1): the texts went through the short-read
+//!               coder; 4 (version 3 only): the numbers are ranks
 //!     varint+bytes  one op per line that has a token in this column
-//!     nums      the numbers of the OP_NUM / OP_DELTA tokens, in line order
+//!     nums      the numbers of the OP_NUM / OP_DELTA tokens, in line order;
+//!               with flag 4 their ranks, or the differences of the ranks
+//!     nums      with flag 4 only: the distinct numbers of the column in
+//!               rising order, each as the difference to the one before
 //!     varint+bytes  the texts of the OP_TEXT tokens, each ended by '\n'; or,
 //!               with flag 2, what seqcodec makes of those texts
 //!   nums = varint count, byte width, then `width` planes of `count` bytes:
@@ -57,6 +69,18 @@ const VERSION_CODED_TEXT: u8 = 2;
 /// Column flags.
 const FLAG_DELTA: u8 = 1;
 const FLAG_CODED_TEXT: u8 = 2;
+/// Written when the numbers of some column are stored as ranks.
+const VERSION_RANKED: u8 = 3;
+/// The numbers of the column are stored as their ranks among the distinct
+/// numbers of the column, and the sorted distinct numbers follow them.
+const FLAG_RANK: u8 = 4;
+/// A column is looked at for ranks only if its largest number is below this:
+/// the distinct numbers are found with a table that has an entry per value.
+const RANK_LIMIT: u64 = 1 << 20;
+/// Ranks are taken only if they should save this many bits per number at
+/// least. Without it two columns of HiSeq names that hardly ever change took
+/// ranks, for 125 bytes of 4.2 MB.
+const RANK_GAIN: f64 = 1.0 / 16.0;
 /// A line is cut into at most this many tokens; the last one takes the rest.
 const MAX_TOKENS: usize = 64;
 /// Longest digit run stored as a number (always fits in 63 bits).
@@ -118,6 +142,12 @@ fn put_nums_wide(out: &mut Vec<u8>, vals: &[u64], least: usize) {
     }
 }
 
+/// Size in bits of `n` bytes that occur as often as `hist` says, entropy coded.
+fn hist_bits(hist: &[u64; 256], n: usize) -> f64 {
+    let n = n as f64;
+    hist.iter().filter(|&&c| c > 0).map(|&c| c as f64 * (n / c as f64).log2()).sum()
+}
+
 /// Rough size in bits of `vals` stored as byte planes and entropy coded.
 fn plane_bits(vals: &[u64]) -> f64 {
     let mut bits = 0.0;
@@ -126,10 +156,88 @@ fn plane_bits(vals: &[u64]) -> f64 {
         for &v in vals {
             hist[(v >> (8 * plane)) as u8 as usize] += 1;
         }
-        let n = vals.len() as f64;
-        bits += hist.iter().filter(|&&c| c > 0).map(|&c| c as f64 * (n / c as f64).log2()).sum::<f64>();
+        bits += hist_bits(&hist, vals.len());
     }
     bits
+}
+
+/// The numbers of a column as ranks.
+struct Ranked {
+    /// What is stored for every number: its rank, or with `delta` the
+    /// difference to the rank before where a number follows a number.
+    stored: Vec<u64>,
+    delta: bool,
+    /// The distinct numbers in rising order, each as the difference to the
+    /// one before.
+    steps: Vec<u64>,
+}
+
+/// The numbers of `col` as ranks among the distinct numbers of the column,
+/// if that should code clearly smaller than `bits`, the rough size of the
+/// better of number and difference: by 1/32 and by RANK_GAIN bits per number
+/// at least, with the list of the distinct numbers counted in at a byte per
+/// plane and value. The sizes are those of byte planes, entropy coded, as
+/// for the choice between number and difference.
+///
+/// Measured on 33.4 M names of a NovaSeq (10x, reads of 28 bases): x goes
+/// from 14.96 bits as a number to 10.79 as a difference of ranks, y from
+/// 0.90 as a difference to 0.72; the IDs from 69.9 MB to 54.0 MB.
+fn ranked(col: &Column, bits: f64) -> Option<Ranked> {
+    let n = col.nums.len();
+    let least = (bits / 32.0).max(n as f64 * RANK_GAIN);
+    // A column that costs next to nothing has nothing to gain: this leaves
+    // out the columns that never or hardly ever change before any work.
+    if bits <= least {
+        return None;
+    }
+    let max = col.nums.iter().copied().max()?;
+    if max >= RANK_LIMIT {
+        return None;
+    }
+    let mut rank_of = vec![0u32; max as usize + 1];
+    for &v in &col.nums {
+        rank_of[v as usize] = 1;
+    }
+    let mut table = Vec::new();
+    for (v, rank) in rank_of.iter_mut().enumerate() {
+        if *rank != 0 {
+            *rank = table.len() as u32;
+            table.push(v as u64);
+        }
+    }
+    // With more than half of the values in use a rank is one bit shorter
+    // than the number at the very most.
+    if table.len() > rank_of.len() / 2 {
+        return None;
+    }
+    let ranks: Vec<u32> = col.nums.iter().map(|&v| rank_of[v as usize]).collect();
+    let difference = |i: usize| match col.after_num[i] {
+        true => zigzag((ranks[i] as u64).wrapping_sub(ranks[i - 1] as u64)),
+        false => ranks[i] as u64,
+    };
+    // Both forms are counted in one pass: [0] the ranks, [1] the differences.
+    let width = width_of(&[2 * (table.len() as u64 - 1)]);
+    let mut hist = vec![[[0u64; 256]; 2]; width];
+    for i in 0..n {
+        let (rank, diff) = (ranks[i] as u64, difference(i));
+        for (plane, h) in hist.iter_mut().enumerate() {
+            h[0][(rank >> (8 * plane)) as u8 as usize] += 1;
+            h[1][(diff >> (8 * plane)) as u8 as usize] += 1;
+        }
+    }
+    let bits_of = |form: usize| hist.iter().map(|h| hist_bits(&h[form], n)).sum::<f64>();
+    let (bits_rank, bits_diff) = (bits_of(0), bits_of(1));
+    let delta = bits_diff < bits_rank;
+    let steps: Vec<u64> = (0..table.len()).map(|i| if i > 0 { table[i] - table[i - 1] } else { table[0] }).collect();
+    let bits_list = (8 * width_of(&steps) * steps.len()) as f64;
+    if bits_rank.min(bits_diff) + bits_list >= bits - least {
+        return None;
+    }
+    let stored = match delta {
+        true => (0..n).map(difference).collect(),
+        false => ranks.iter().map(|&rank| rank as u64).collect(),
+    };
+    Some(Ranked { stored, delta, steps })
 }
 
 #[derive(Default)]
@@ -336,11 +444,6 @@ fn encode_cut<'a, T: Sync>(items: &'a [T], line: impl Fn(&'a T) -> &'a [u8] + Sy
     }
 
     let coded: Vec<Option<Vec<u8>>> = cols.iter().map(|col| coded_text(&col.text, per_line.len(), level)).collect();
-    let mut out = vec![if coded.iter().any(|c| c.is_some()) { VERSION_CODED_TEXT } else { VERSION }];
-    put_varint(&mut out, per_line.len() as u64);
-    // One plane at least, also when no line has a token: see the layout.
-    put_nums_wide(&mut out, &per_line, 1);
-    put_varint(&mut out, cols.len() as u64);
     // The columns are made ready side by side.
     let ready: Vec<Vec<u8>> = cols
         .par_iter_mut()
@@ -353,7 +456,10 @@ fn encode_cut<'a, T: Sync>(items: &'a [T], line: impl Fn(&'a T) -> &'a [u8] + Sy
             let deltas: Vec<u64> = (0..col.nums.len())
                 .map(|i| if col.after_num[i] { zigzag(col.nums[i].wrapping_sub(col.nums[i - 1])) } else { col.nums[i] })
                 .collect();
-            let use_delta = plane_bits(&deltas) < plane_bits(&col.nums);
+            let (bits_delta, bits_plain) = (plane_bits(&deltas), plane_bits(&col.nums));
+            // Numbers that take few of the values of their range go as ranks.
+            let ranked = ranked(col, bits_delta.min(bits_plain));
+            let use_delta = ranked.as_ref().map_or(bits_delta < bits_plain, |ranked| ranked.delta);
             if use_delta {
                 let mut i = 0;
                 for op in col.ops.iter_mut().filter(|op| **op == OP_NUM) {
@@ -363,13 +469,32 @@ fn encode_cut<'a, T: Sync>(items: &'a [T], line: impl Fn(&'a T) -> &'a [u8] + Sy
                     i += 1;
                 }
             }
-            out.push(if use_delta { FLAG_DELTA } else { 0 } | if coded.is_some() { FLAG_CODED_TEXT } else { 0 });
+            out.push(if use_delta { FLAG_DELTA } else { 0 } | if coded.is_some() { FLAG_CODED_TEXT } else { 0 } | if ranked.is_some() { FLAG_RANK } else { 0 });
             put_bytes(&mut out, &col.ops);
-            put_nums(&mut out, if use_delta { &deltas } else { &col.nums });
+            match &ranked {
+                Some(ranked) => {
+                    put_nums(&mut out, &ranked.stored);
+                    put_nums(&mut out, &ranked.steps);
+                }
+                None => put_nums(&mut out, if use_delta { &deltas } else { &col.nums }),
+            }
             put_bytes(&mut out, coded.as_deref().unwrap_or(&col.text));
             out
         })
         .collect();
+    // The version says what a column may hold.
+    let version = if ready.iter().any(|column| column[0] & FLAG_RANK != 0) {
+        VERSION_RANKED
+    } else if coded.iter().any(|c| c.is_some()) {
+        VERSION_CODED_TEXT
+    } else {
+        VERSION
+    };
+    let mut out = vec![version];
+    put_varint(&mut out, per_line.len() as u64);
+    // One plane at least, also when no line has a token: see the layout.
+    put_nums_wide(&mut out, &per_line, 1);
+    put_varint(&mut out, cols.len() as u64);
     for column in &ready {
         out.extend_from_slice(column);
     }
@@ -445,6 +570,9 @@ impl Nums<'_> {
 struct ColumnReader<'a> {
     ops: &'a [u8],
     nums: Nums<'a>,
+    /// With FLAG_RANK: the distinct numbers of the column in rising order;
+    /// `nums` and `prev_num` are then ranks among them.
+    table: Option<Vec<u64>>,
     text: &'a [u8],
     prev_text: &'a [u8],
     prev_num: Option<u64>,
@@ -468,7 +596,7 @@ fn push_decimal(out: &mut Vec<u8>, mut v: u64) {
 pub fn decode(data: &[u8]) -> io::Result<Vec<u8>> {
     let mut r = Reader { data };
     let version = r.byte()?;
-    if version != VERSION && version != VERSION_CODED_TEXT {
+    if version != VERSION && version != VERSION_CODED_TEXT && version != VERSION_RANKED {
         return Err(corrupt("unknown format version (made by a newer fqzip?)"));
     }
     let lines = r.varint()?;
@@ -490,18 +618,40 @@ pub fn decode(data: &[u8]) -> io::Result<Vec<u8>> {
     let mut decoded: Vec<Option<Vec<u8>>> = Vec::new();
     for _ in 0..ncols {
         let flags = r.byte()?;
-        if flags > if version == VERSION { FLAG_DELTA } else { FLAG_DELTA | FLAG_CODED_TEXT } {
+        let known = match version {
+            VERSION => FLAG_DELTA,
+            VERSION_CODED_TEXT => FLAG_DELTA | FLAG_CODED_TEXT,
+            _ => FLAG_DELTA | FLAG_CODED_TEXT | FLAG_RANK,
+        };
+        if flags > known {
             return Err(corrupt("bad column header"));
         }
         let ops = r.bytes()?;
         let nums = r.nums()?;
+        let table = if flags & FLAG_RANK != 0 {
+            let mut steps = r.nums()?;
+            // Every number of the list is the number of one token at least;
+            // a list without planes could claim any length.
+            if steps.count > ops.len() as u64 {
+                return Err(corrupt("a list of numbers is longer than its column"));
+            }
+            let mut table = Vec::with_capacity(steps.count as usize);
+            let mut value = 0u64;
+            for _ in 0..steps.count {
+                value = value.wrapping_add(steps.next()?);
+                table.push(value);
+            }
+            Some(table)
+        } else {
+            None
+        };
         let text = r.bytes()?;
         decoded.push(if flags & FLAG_CODED_TEXT != 0 {
             Some(seqcodec::decode(text).map_err(|e| corrupt(&format!("texts of a column: {e}")))?)
         } else {
             None
         });
-        heads.push((ops, nums, text));
+        heads.push((ops, nums, table, text));
     }
     if !r.data.is_empty() {
         return Err(corrupt("extra data at the end"));
@@ -509,7 +659,7 @@ pub fn decode(data: &[u8]) -> io::Result<Vec<u8>> {
     let mut cols: Vec<ColumnReader> = heads
         .into_iter()
         .zip(&decoded)
-        .map(|((ops, nums, text), decoded)| ColumnReader { ops, nums, text: decoded.as_deref().unwrap_or(text), prev_text: &[], prev_num: None })
+        .map(|((ops, nums, table, text), decoded)| ColumnReader { ops, nums, table, text: decoded.as_deref().unwrap_or(text), prev_text: &[], prev_num: None })
         .collect();
 
     let mut out = Vec::new();
@@ -540,6 +690,9 @@ pub fn decode(data: &[u8]) -> io::Result<Vec<u8>> {
                         v = prev.wrapping_add(unzigzag(v));
                     }
                     col.prev_num = Some(v);
+                    if let Some(table) = &col.table {
+                        v = *usize::try_from(v).ok().and_then(|rank| table.get(rank)).ok_or_else(|| corrupt("a rank beyond the list of numbers"))?;
+                    }
                     push_decimal(&mut out, v);
                 }
                 _ => return Err(corrupt("unknown token type")),
@@ -642,6 +795,67 @@ mod tests {
         let mut old = coded.clone();
         old[0] = VERSION;
         assert!(decode(&old).is_err());
+    }
+
+    #[test]
+    fn sparse_numbers_are_stored_as_ranks() {
+        // Names of a patterned flow cell: x takes one value in 18 or 19, y
+        // goes up in steps of 15 or 16 and stays for a few reads.
+        let mut seed = 88172645463325252u64;
+        let mut r = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let xs: Vec<u64> = (0..1700).map(|i| 1000 + i * 18 + i * 3 / 4).collect();
+        let mut y = 1000;
+        let ids: Vec<Vec<u8>> = (0..30000)
+            .map(|i| {
+                if r() % 5 == 0 {
+                    y += 15 + r() % 2 + 31 * (r() % 3);
+                }
+                if i % 9000 == 8999 {
+                    y = 1000;
+                }
+                format!("A00519:593:HNW3FDSXY:1:{}:{}:{} 1:N:0:GGTCAATA", 1101 + i / 9000, xs[(r() % 1700) as usize], y).into_bytes()
+            })
+            .collect();
+        let lines: Vec<&[u8]> = ids.iter().map(|l| l.as_slice()).collect();
+        round_trip(&lines);
+        let coded = encode(lines.iter().copied(), 3);
+        assert_eq!(coded[0], VERSION_RANKED);
+        // The same names with x anywhere: no ranks.
+        let free: Vec<Vec<u8>> = (0..30000).map(|i| format!("A00519:593:HNW3FDSXY:1:1101:{}:{} 1:N:0:GGTCAATA", 1000 + r() % 31000, 1000 + i).into_bytes()).collect();
+        let free_lines: Vec<&[u8]> = free.iter().map(|l| l.as_slice()).collect();
+        round_trip(&free_lines);
+        assert_eq!(encode(free_lines.iter().copied(), 3)[0], VERSION);
+        // Numbers that take few values but hardly ever change: no ranks.
+        let calm: Vec<Vec<u8>> = (0..30000).map(|i| format!("HWI:{}:H73:{}:x{}", 244 + i / 20000, 1 + i / 10000 * 3, r() % 2).into_bytes()).collect();
+        let calm_lines: Vec<&[u8]> = calm.iter().map(|l| l.as_slice()).collect();
+        round_trip(&calm_lines);
+        assert_eq!(encode(calm_lines.iter().copied(), 3)[0], VERSION);
+        // A few names do not pay for a list of their numbers.
+        round_trip(&lines[..40]);
+        assert_eq!(encode(lines[..40].iter().copied(), 3)[0], VERSION);
+        // Damage is an error, never a panic.
+        let some = &lines[..12000];
+        let coded = encode(some.iter().copied(), 3);
+        assert_eq!(coded[0], VERSION_RANKED);
+        for cut in (0..coded.len()).step_by(97) {
+            assert!(decode(&coded[..cut]).is_err(), "cut at {cut}");
+        }
+        for i in (0..coded.len()).step_by(31) {
+            let mut bad = coded.clone();
+            bad[i] ^= if i % 2 == 0 { 0x21 } else { 0xff };
+            let _ = decode(&bad);
+        }
+        // Versions 1 and 2 know no ranks.
+        for version in [VERSION, VERSION_CODED_TEXT] {
+            let mut old = coded.clone();
+            old[0] = version;
+            assert!(decode(&old).is_err());
+        }
     }
 
     #[test]

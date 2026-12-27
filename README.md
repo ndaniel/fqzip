@@ -2,7 +2,8 @@
 
 `fqzip` is a lossless compressor for FASTQ files (single-end, short reads),
 written in Rust. It stores a FASTQ file as a `.fqz` archive and gives back the
-original file byte for byte, in the original read order. The aim is an archive
+original file byte for byte, in the original read order (a file with Windows
+line ends, CR LF, comes back with Unix line ends, LF). The aim is an archive
 about as small as those of state-of-the-art compressors, made several times
 faster.
 
@@ -31,8 +32,9 @@ zcat reads.fastq.gz | fqzip -f fqz > reads.fqz
 fqzip -d < reads.fqz | next_tool
 ```
 
-`fqzip -h` lists the options. The defaults are meant to be right for reads of
-36 to 300 bases, and all cores are used.
+`fqzip -h` (or `--help`) lists the options, and `fqzip -v` (or `--version`)
+shows the version. The defaults are meant to be right for reads of 36 to 300
+bases, and all cores are used.
 
 ## Comparison
 
@@ -47,20 +49,20 @@ with the input.
 | File | FASTQ | SPRING | fqzip | fqzip is smaller by |
 |---|---:|---:|---:|---:|
 | RNA-seq, 129,325 reads of 150 bases | 42.8 | 4.36 | 4.10 | 5.9% |
-| E. coli (SRR2584863_1), 1.55 M reads of 150 bases | 571.3 | 74.07 | 67.91 | 8.3% |
-| 3' RNA-seq, 9.2 M reads of 62 bases | 1,786.0 | 130.23 | 125.13 | 3.9% |
-| 1 M reads of 62 bases | 184.2 | 13.99 | 13.40 | 4.2% |
+| E. coli (SRR2584863_1), 1.55 M reads of 150 bases | 571.3 | 74.07 | 67.39 | 9.0% |
+| 3' RNA-seq, 9.2 M reads of 62 bases | 1,786.0 | 130.23 | 124.24 | 4.6% |
+| 1 M reads of 62 bases | 184.2 | 13.99 | 13.30 | 4.9% |
 | 1 M reads of 21 bases (barcode and UMI) | 102.2 | 7.31 | 5.77 | 21.1% |
 
 **Time**, in seconds (wall clock, the median of the three runs):
 
 | File | Compress: SPRING | Compress: fqzip | Decompress: SPRING | Decompress: fqzip |
 |---|---:|---:|---:|---:|
-| RNA-seq, 129,325 reads of 150 bases | 4.4 | 0.9 | 2.7 | 0.6 |
-| E. coli (SRR2584863_1), 1.55 M reads of 150 bases | 48.4 | 6.2 | 9.8 | 4.1 |
-| 3' RNA-seq, 9.2 M reads of 62 bases | 45.7 | 18.4 | 23.3 | 10.1 |
-| 1 M reads of 62 bases | 6.4 | 2.9 | 3.3 | 1.6 |
-| 1 M reads of 21 bases (barcode and UMI) | 4.3 | 1.4 | 2.1 | 1.4 |
+| RNA-seq, 129,325 reads of 150 bases | 4.6 | 0.9 | 2.7 | 0.6 |
+| E. coli (SRR2584863_1), 1.55 M reads of 150 bases | 53.5 | 6.2 | 9.0 | 3.7 |
+| 3' RNA-seq, 9.2 M reads of 62 bases | 47.0 | 18.4 | 23.8 | 9.7 |
+| 1 M reads of 62 bases | 6.7 | 3.0 | 3.3 | 1.6 |
+| 1 M reads of 21 bases (barcode and UMI) | 4.5 | 1.4 | 2.1 | 1.4 |
 
 ## Authorship
 
@@ -78,5 +80,7 @@ The list of adapters in `src/adapters.txt` is collected from the lists that
 come with fastp, BBMap, Trimmomatic and FastQC.
 
 ## License
+
+Copyright (c) 2026 Daniel Nicorici <Daniel.Nicorici@gmail.com>
 
 This project is licensed under the GNU General Public License v3.0.

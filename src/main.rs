@@ -216,6 +216,12 @@ options:
   -d       decompress: turn a .fqz back into the original FASTQ
   -k INT   k-mer length, 1..31, or 0 (default): chosen from the length of
            the reads
+  -K INT   k-mer length for reads of single-cell cDNA, which fqzip
+           recognizes by itself, 1..31 (default 27); -k is not used for
+           them
+  -s       for fqz: take the reads as single-cell cDNA, so that -K and -C
+           hold for them. fqzip recognizes such reads by itself; this is
+           for reads that it does not recognize
   -n INT   number of hash functions, 1..16 (default 1)
   -R       for fqz: take the reads as coming from one strand. By default
            both strands are looked at (smaller for reads from both strands
@@ -237,6 +243,13 @@ options:
            at about 2 to 2.5 times the block size (1 to 1.6 times when the
            archive is decompressed later). The block size hardly changes
            the size of the archive.
+  -c INT   for fqz: megabytes of sequence that are coded as one piece: 8,
+           16, 32, 64, 128 or 256 (default 64). Larger pieces give a
+           smaller archive where the reads repeat each other far apart
+           (long reads, deep coverage), and a slower run where they leave
+           some cores idle
+  -C INT   for fqz: the same for reads of single-cell cDNA, which fqzip
+           recognizes by itself (default 128); -c is not used for them
   -T DIR   directory for temporary files (default: $TMPDIR, else the
            directory of the output file, else the current directory). They
            are needed if the input is larger than one block, also when such
@@ -244,7 +257,8 @@ options:
   -l INT   compression level: 1..19 for .fqz (default 9), 1..9 for .gz
            (default 6)
   -t INT   threads (default: all cores)
-  -h       show this help
+  -h       show this help (also --help)
+  -v       show the version of fqzip (also --version)
 
 In an archive, -k, -n, -R and -1 have no effect on reads shorter than 35
 bases.
@@ -262,8 +276,15 @@ struct Opts {
     k: usize,
     /// No -k was given: k is chosen from the length of the reads.
     k_auto: bool,
-    /// With `k_auto`: the read length that k was chosen for.
+    /// The read length that k was chosen for, by `k_auto` or for cDNA.
     k_for: usize,
+    /// The reads are cDNA of a single-cell library (found when the first
+    /// reads are in): k is `k_cdna` for them, whatever -k says, and their
+    /// contigs are coded in pieces of `piece_cdna`.
+    cdna: bool,
+    k_cdna: usize,
+    /// -s: the reads are to be taken as such cDNA, whatever they look like.
+    cdna_asked: bool,
     n: usize,
     threads: usize,
     /// None means the default of the output format.
@@ -279,6 +300,10 @@ struct Opts {
     number_ids: bool,
     /// Bytes of FASTQ text handled at a time.
     block: usize,
+    /// Megabytes of contigs coded as one piece: for reads in general, and
+    /// for reads of single-cell cDNA.
+    piece: usize,
+    piece_cdna: usize,
     /// Directory for temporary files, if one was given.
     tmp: Option<String>,
     /// None: stdin.
@@ -340,6 +365,33 @@ fn auto_k(len: usize) -> usize {
     ((7 + (len + 5) / 11) | 1).clamp(K_MIN, K_MAX)
 }
 
+/// cDNA of a single-cell or spatial library (10x Genomics and the like) is
+/// known by the end of the template-switch oligo, which a few reads in a
+/// hundred begin with or hold; adapters.txt has it inside a longer primer.
+/// Of the first 5,000 reads it was found in 3.3% (10x 3' v3, Read 2) and
+/// 6.3% (Visium, Read 2), and in none of seven other files (genomes,
+/// a metagenome, RNA-seq without it).
+const CDNA_MARK: &[u8] = b"AAGCAGTGGTATCAACGCAGAG";
+/// So many of the first K_SAMPLE reads, one in a hundred, must hold it.
+const CDNA_READS: usize = K_SAMPLE / 100;
+/// Such reads, if they are of these lengths, or any reads with -s, get
+/// this k unless -K gives another (-k is for all other reads). Each transcript is covered by few reads, which seldom share a
+/// minimizer by chance of place; a longer k-mer is found in fewer wrong
+/// places. Measured on reads of 91 and of 90 bases (33.4 M and 11.7 M,
+/// archive bytes): k = 15, by the length, 496,324,608 and 129,687,040;
+/// 21: 489,313,280; 23: 488,436,224 and 129,354,240; 27: 487,950,336
+/// (-1.7%) and 129,318,912; 31: 487,971,840 and 129,358,848; no more CPU
+/// time. Reads of other kinds lose by it (a metagenome of 100 bases +0.29%
+/// with 27, a genome of 150 bases +0.22%), so it is not the rule for all.
+const CDNA_K: usize = 27;
+const CDNA_LENGTHS: std::ops::RangeInclusive<usize> = 75..=120;
+
+/// Do the first K_SAMPLE reads of a block look like such cDNA?
+fn looks_like_cdna(block: &Block) -> bool {
+    let holds = |r: &Rec| r.seq_line(&block.buf).windows(CDNA_MARK.len()).any(|w| w == CDNA_MARK);
+    block.recs.iter().take(K_SAMPLE).filter(|r| holds(r)).count() >= CDNA_READS.max(1)
+}
+
 /// The median length of the first K_SAMPLE reads of a block; None without reads.
 fn typical_length(block: &Block) -> Option<usize> {
     let mut lens: Vec<usize> = block.recs.iter().take(K_SAMPLE).map(|r| r.seq_line(&block.buf).len()).collect();
@@ -389,6 +441,9 @@ fn parse_args() -> Opts {
         k: K_DEFAULT,
         k_auto: true,
         k_for: 0,
+        cdna: false,
+        k_cdna: CDNA_K,
+        cdna_asked: false,
         n: 1,
         threads: std::thread::available_parallelism().map(|x| x.get()).unwrap_or(1),
         level: None,
@@ -397,6 +452,8 @@ fn parse_args() -> Opts {
         two_rounds: false,
         number_ids: false,
         block: DEFAULT_BLOCK,
+        piece: basecodec::BLOCK >> 20,
+        piece_cdna: basecodec::CDNA_BLOCK >> 20,
         tmp: None,
         input: None,
         output: None,
@@ -406,6 +463,8 @@ fn parse_args() -> Opts {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
     let mut block_given = false;
+    // -c or -C, whichever came last.
+    let mut piece_given = None;
     // -r (both strands, the default in an archive) and -R (one strand).
     let (mut both_given, mut one_strand) = (false, false);
     // -2 (further rounds, the default in an archive) and -1 (one round).
@@ -423,11 +482,27 @@ fn parse_args() -> Opts {
                 print!("{USAGE}");
                 process::exit(0);
             }
+            "-v" | "--version" => {
+                println!(
+                    "fqzip {}\n\
+                     Copyright (c) 2026 Daniel Nicorici <Daniel.Nicorici@gmail.com>\n\
+                     License: GNU General Public License, version 3 <https://www.gnu.org/licenses/gpl-3.0.html>\n\
+                     This is free software: you may change and redistribute it under that license.\n\
+                     There is NO WARRANTY, to the extent permitted by law.",
+                    env!("CARGO_PKG_VERSION")
+                );
+                process::exit(0);
+            }
             "-k" => {
                 i += 1;
                 // 0 = chosen from the length of the reads, as without -k.
                 o.k = num(&args, i, "-k");
                 o.k_auto = o.k == 0;
+            }
+            "-s" => o.cdna_asked = true,
+            "-K" => {
+                i += 1;
+                o.k_cdna = num(&args, i, "-K");
             }
             "-n" => {
                 i += 1;
@@ -446,6 +521,16 @@ fn parse_args() -> Opts {
                     .and_then(|s| parse_size(s))
                     .unwrap_or_else(|| die("-b needs a size such as 500M or 4G (at least 1)"));
                 block_given = true;
+            }
+            "-c" => {
+                i += 1;
+                o.piece = num(&args, i, "-c");
+                piece_given = Some("-c");
+            }
+            "-C" => {
+                i += 1;
+                o.piece_cdna = num(&args, i, "-C");
+                piece_given = Some("-C");
             }
             "-l" => {
                 i += 1;
@@ -497,6 +582,9 @@ fn parse_args() -> Opts {
     if o.k < 1 || o.k > K_MAX {
         die("-k must be 0 (chosen from the read length) or between 1 and 31");
     }
+    if o.k_cdna < 1 || o.k_cdna > K_MAX {
+        die("-K must be between 1 and 31");
+    }
     if o.n < 1 || o.n > 16 {
         die("-n must be between 1 and 16");
     }
@@ -526,6 +614,19 @@ fn parse_args() -> Opts {
         die(if one_round { "-1 only applies when writing a .fqz archive" } else { "-2 only applies when writing a .fqz archive" });
     }
     o.two_rounds = fqz_out && !one_round;
+    if o.cdna_asked && !fqz_out {
+        die("-s only applies when writing a .fqz archive");
+    }
+    const PIECES: [usize; 6] = [8, 16, 32, 64, 128, 256];
+    if !PIECES.contains(&o.piece) {
+        die("-c must be 8, 16, 32, 64, 128 or 256");
+    }
+    if !PIECES.contains(&o.piece_cdna) {
+        die("-C must be 8, 16, 32, 64, 128 or 256");
+    }
+    if let Some(flag) = piece_given.filter(|_| !fqz_out) {
+        die(&format!("{flag} only applies when writing a .fqz archive"));
+    }
     if o.number_ids && o.decompress {
         die("-i only applies when compressing");
     }
@@ -561,6 +662,13 @@ struct Input {
     name: String,
     /// Bytes still to come, if known.
     left: Option<u64>,
+    /// The lines end with CR LF, as the first line shows (None: no line end
+    /// was read yet). The CR of such a file is not kept: the reads are then
+    /// coded like those of any other file, and the output of -d has LF.
+    /// With the CR kept as a character of every line no read was merged
+    /// (733,618 reads of 51 bases: 12,504,064 bytes, against 8,761,344
+    /// without it).
+    crlf: Option<bool>,
 }
 
 fn open_input(path: &Option<String>) -> Input {
@@ -579,9 +687,9 @@ fn open_input(path: &Option<String>) -> Input {
     if gzip {
         // Multi: a gzip file may be several gzip streams one after another.
         let reader = Box::new(MultiGzDecoder::new(BufReader::with_capacity(1 << 20, whole)));
-        Input { reader, name, left: None }
+        Input { reader, name, left: None, crlf: None }
     } else {
-        Input { reader: Box::new(whole), name, left: size }
+        Input { reader: Box::new(whole), name, left: size, crlf: None }
     }
 }
 
@@ -601,10 +709,12 @@ impl Input {
                 None => rest.min((buf.len() / 8).max(64 << 20)),
             };
             buf.reserve_exact(step);
+            let before = buf.len();
             let n = (&mut self.reader)
                 .take(step as u64)
                 .read_to_end(buf)
                 .unwrap_or_else(|e| die(&format!("{}: {e}", self.name)));
+            self.drop_cr(buf, before, n < step);
             got += n;
             self.left = match self.left {
                 Some(0) if n == step => None, // longer than its size said
@@ -616,6 +726,39 @@ impl Input {
             }
         }
         true
+    }
+}
+
+impl Input {
+    /// In a file whose lines end with CR LF, take the CR out of every CR LF
+    /// in `buf[before..]`, which was just read; `ended`: the input ends
+    /// there. Other files are left as they are, with any CR that they hold.
+    fn drop_cr(&mut self, buf: &mut Vec<u8>, mut before: usize, ended: bool) {
+        if self.crlf.is_none() {
+            let Some(end) = buf.iter().position(|&c| c == b'\n') else { return };
+            let crlf = end > 0 && buf[end - 1] == b'\r';
+            if crlf {
+                eprintln!("fqzip: the lines of {} end with CR LF; the CR is not kept", self.name);
+            }
+            self.crlf = Some(crlf);
+            before = 0;
+        }
+        if self.crlf != Some(true) {
+            return;
+        }
+        // The LF of a CR that ended the bytes before may have come now.
+        let from = before.saturating_sub(1);
+        let len = buf.len();
+        let mut to = from;
+        for at in from..len {
+            let c = buf[at];
+            let of_line_end = c == b'\r' && if at + 1 < len { buf[at + 1] == b'\n' } else { ended };
+            if !of_line_end {
+                buf[to] = c;
+                to += 1;
+            }
+        }
+        buf.truncate(to);
     }
 }
 
@@ -690,8 +833,9 @@ struct Rec {
 }
 
 impl Rec {
-    // The four lines of the record, without their newlines. A '\r' from a
-    // CRLF file stays part of the line, so every byte is kept.
+    // The four lines of the record, without their newlines. A '\r' at the
+    // end of a line stays part of the line (a file whose first line ends
+    // with CR LF has lost them before it comes here: `Input::drop_cr`).
     fn id<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
         &buf[self.start..self.seq_start - 1]
     }
@@ -2277,7 +2421,13 @@ impl Totals {
             // Nothing was hashed: there are no keys to report.
             eprintln!("fqzip: reads={}{}", self.reads, blocks);
         } else {
-            if o.k_auto {
+            if o.cdna {
+                let kind = if o.cdna_asked { "taken as single-cell cDNA (-s)" } else { "of single-cell cDNA" };
+                eprintln!("fqzip: k={} chosen for reads of {} bases {kind} (the median of the first {K_SAMPLE}); -K sets it", o.k, o.k_for);
+                if o.format == Format::Fqz {
+                    eprintln!("fqzip: single-cell cDNA: the sequence is coded in pieces of {} MB; -C sets it", o.piece_cdna);
+                }
+            } else if o.k_auto {
                 eprintln!("fqzip: k={} chosen for reads of {} bases (the median of the first {K_SAMPLE}); -k sets it", o.k, o.k_for);
             }
             eprintln!(
@@ -2760,10 +2910,16 @@ fn main() {
     let first = blocks.next();
     // The k-mer length is chosen once, for the whole file: the keys of all
     // its reads are sorted together.
-    if let (true, Some(len)) = (o.k_auto, typical_length(&first)) {
-        o.k = auto_k(len);
+    // So is what kind of reads they are: single-cell cDNA has a k (-K) and
+    // a size of the pieces (-C) of its own, and -k and -c are for all
+    // other reads.
+    let length = typical_length(&first);
+    o.cdna = o.cdna_asked || length.map_or(false, |len| CDNA_LENGTHS.contains(&len) && looks_like_cdna(&first));
+    if let Some(len) = length.filter(|_| o.cdna || o.k_auto) {
+        o.k = if o.cdna { o.k_cdna } else { auto_k(len) };
         o.k_for = len;
     }
+    basecodec::set_block(if o.cdna { o.piece_cdna } else { o.piece } << 20);
     // An input of one block gives an archive without block names.
     let one_block = first.last;
     let mut sink = if o.format == Format::Fqz {

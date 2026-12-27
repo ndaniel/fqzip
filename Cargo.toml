@@ -1,10 +1,10 @@
 [package]
 name = "fqzip"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Daniel Nicorici <Daniel.Nicorici@gmail.com>"]
 description = "A compressor for FASTQ files"
-license = "GPL-3.0-or-later"
+license = "GPL-3.0-only"
 
 [dependencies]
 # gzip. With zlib-rs, which reads a .gz about a third faster than the

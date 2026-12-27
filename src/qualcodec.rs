@@ -26,10 +26,10 @@
 //! each quality occurs: a frequent quality takes one or two.
 //!
 //! Layout (integers little-endian):
-//!   u8   format version (4)
+//!   u8   format version (5)
 //!   u8   K = number of distinct quality bytes (0..=64), then those K bytes
 //!   K bytes: for each quality, the number of decisions it takes
-//!   15 bytes: the positions where the places 1 to 15 start
+//!   15 × u16: the positions where the places 1 to 15 start
 //!   u8   the jumps of a read are told apart in steps of 2 to this power
 //!   u64  number of blocks
 //!   per block: u64 reads, u64 qualities, u64 coded bytes, u32 CRC-32
@@ -39,11 +39,15 @@ use std::io;
 
 use rayon::prelude::*;
 
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 /// A position in the read is one of this many places.
 const PLACES: usize = 16;
 /// Positions from this one on are in the place of the one before.
-const POSITIONS: usize = 256;
+/// (It was 256: the last 46 qualities of a read of 301 bases then shared a
+/// place, and the places were fitted to the first 256 positions. With 512
+/// the archive of 2.85 M reads of 301 bases is 1.4% smaller, that of their
+/// mates 0.14%.)
+const POSITIONS: usize = 512;
 /// More distinct quality bytes than this are not handled (the caller then
 /// stores the qualities another way).
 pub const MAX_SYMBOLS: usize = 64;
@@ -222,18 +226,18 @@ impl<'a> Decoder<'a> {
 /// archives of five files got 0.6% to 10% smaller with these.) The read
 /// length is the one that reads holding 99% of the qualities do not exceed,
 /// so that a few long reads do not stretch the parts.
-fn places_of(reads: &[&[u8]]) -> [u8; PLACES - 1] {
+fn places_of(reads: &[&[u8]]) -> [u16; PLACES - 1] {
     let length = read_length(reads);
     const FIRST: [usize; 6] = [1, 2, 3, 5, 8, 12];
     let rest = length.max(22) - FIRST[5];
     std::array::from_fn(|i| match FIRST.get(i) {
-        Some(&start) => start as u8,
-        None => (FIRST[5] + (i - 5) * rest / 10).min(POSITIONS - 1) as u8,
+        Some(&start) => start as u16,
+        None => (FIRST[5] + (i - 5) * rest / 10).min(POSITIONS - 1) as u16,
     })
 }
 
 /// The length that the reads holding 99% of the qualities do not exceed
-/// (a read longer than 256 counts as one of 256; 0 without qualities).
+/// (a read longer than 512 counts as one of 512; 0 without qualities).
 fn read_length(reads: &[&[u8]]) -> usize {
     // How many qualities are in reads of each length (the longest together).
     let mut held = [0u64; POSITIONS + 1];
@@ -265,7 +269,7 @@ const SAMPLE_STEP: usize = 16;
 /// that the rule cannot know, as at base 101 of one file of 150 bases with
 /// 38 distinct qualities, the archive is 0.7% smaller; four other files
 /// 0.06% to 0.1%.)
-fn learned_places(k: usize, number: &[u8; 256], sample: &[&[u8]]) -> Option<[u8; PLACES - 1]> {
+fn learned_places(k: usize, number: &[u8; 256], sample: &[&[u8]]) -> Option<[u16; PLACES - 1]> {
     // How often quality q follows quality q1 at each position (q1 of the
     // first position: 0, as in the model).
     let mut count = vec![0u32; POSITIONS * k * k];
@@ -328,11 +332,11 @@ fn learned_places(k: usize, number: &[u8; 256], sample: &[&[u8]]) -> Option<[u8;
             }
         }
     }
-    let mut starts = [0u8; PLACES - 1];
+    let mut starts = [0u16; PLACES - 1];
     let mut j = longest;
     for r in (1..=runs).rev() {
         j = from[r][j];
-        starts[r - 1] = j as u8;
+        starts[r - 1] = j as u16;
     }
     Some(starts)
 }
@@ -341,7 +345,7 @@ fn learned_places(k: usize, number: &[u8; 256], sample: &[&[u8]]) -> Option<[u8;
 /// the reads' length and qualities (`step_of`). The places are the fitted
 /// ones if they code a sample of the reads in fewer bytes than those of the
 /// rule (`places_of`), which are kept otherwise.
-fn choose(k: usize, number: &[u8; 256], tree: &Tree, reads: &[&[u8]]) -> ([u8; PLACES - 1], u32) {
+fn choose(k: usize, number: &[u8; 256], tree: &Tree, reads: &[&[u8]]) -> ([u16; PLACES - 1], u32) {
     let rule = places_of(reads);
     let shift = step_of(k, read_length(reads));
     // At most a sixteenth of the reads: the sample is coded twice, which
@@ -350,14 +354,14 @@ fn choose(k: usize, number: &[u8; 256], tree: &Tree, reads: &[&[u8]]) -> ([u8; P
     // of 1 MB, and 5% with a sixteenth; the archive is 0.1% larger).
     let sample: Vec<&[u8]> = reads.iter().step_by((reads.len() / SAMPLE).max(SAMPLE_STEP)).copied().collect();
     let Some(fitted) = learned_places(k, number, &sample).filter(|fitted| *fitted != rule) else { return (rule, shift) };
-    let size = |places: &[u8; PLACES - 1]| encode_block(k, number, tree, places, shift, &sample).0.len();
+    let size = |places: &[u16; PLACES - 1]| encode_block(k, number, tree, places, shift, &sample).0.len();
     let (with_rule, with_fitted) = rayon::join(|| size(&rule), || size(&fitted));
     (if with_fitted < with_rule { fitted } else { rule }, shift)
 }
 
 /// The place of every position: the number of places that start at or
 /// before it.
-fn place_table(starts: &[u8; PLACES - 1]) -> [u8; POSITIONS] {
+fn place_table(starts: &[u16; PLACES - 1]) -> [u8; POSITIONS] {
     std::array::from_fn(|pos| starts.iter().filter(|&&start| start as usize <= pos).count() as u8)
 }
 
@@ -416,7 +420,7 @@ fn depth_of(k: usize) -> u32 {
 }
 
 impl<const STEP: u32> Model<STEP> {
-    fn new(k: usize, places: &[u8; PLACES - 1], shift: u32) -> Self {
+    fn new(k: usize, places: &[u16; PLACES - 1], shift: u32) -> Self {
         let depth = depth_of(k);
         let k = k.max(1) as u32;
         let contexts = (k * k * PLACES as u32 * 4) as usize;
@@ -632,11 +636,11 @@ macro_rules! with_step {
     };
 }
 
-fn encode_block(k: usize, number: &[u8; 256], tree: &Tree, places: &[u8; PLACES - 1], shift: u32, reads: &[&[u8]]) -> (Vec<u8>, u32) {
+fn encode_block(k: usize, number: &[u8; 256], tree: &Tree, places: &[u16; PLACES - 1], shift: u32, reads: &[&[u8]]) -> (Vec<u8>, u32) {
     with_step!(shift, encode_block_as(k, number, tree, places, reads))
 }
 
-fn encode_block_as<const STEP: u32>(k: usize, number: &[u8; 256], tree: &Tree, places: &[u8; PLACES - 1], reads: &[&[u8]], shift: u32) -> (Vec<u8>, u32) {
+fn encode_block_as<const STEP: u32>(k: usize, number: &[u8; 256], tree: &Tree, places: &[u16; PLACES - 1], reads: &[&[u8]], shift: u32) -> (Vec<u8>, u32) {
     let mut m = Model::<STEP>::new(k, places, shift);
     let symbols: usize = reads.iter().map(|r| r.len()).sum();
     let mut rc = Encoder::with_capacity(symbols / 2);
@@ -683,12 +687,12 @@ fn encode_block_as<const STEP: u32>(k: usize, number: &[u8; 256], tree: &Tree, p
     (rc.finish(), crc.finalize())
 }
 
-fn decode_block(alphabet: &[u8], tree: &Tree, places: &[u8; PLACES - 1], shift: u32, lens: &[usize], coded: &[u8], crc: u32, out: &mut [u8]) -> io::Result<()> {
+fn decode_block(alphabet: &[u8], tree: &Tree, places: &[u16; PLACES - 1], shift: u32, lens: &[usize], coded: &[u8], crc: u32, out: &mut [u8]) -> io::Result<()> {
     with_step!(shift, decode_block_as(alphabet, tree, places, lens, coded, crc, out))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_block_as<const STEP: u32>(alphabet: &[u8], tree: &Tree, places: &[u8; PLACES - 1], lens: &[usize], coded: &[u8], crc: u32, out: &mut [u8], shift: u32) -> io::Result<()> {
+fn decode_block_as<const STEP: u32>(alphabet: &[u8], tree: &Tree, places: &[u16; PLACES - 1], lens: &[usize], coded: &[u8], crc: u32, out: &mut [u8], shift: u32) -> io::Result<()> {
     let mut m = Model::<STEP>::new(alphabet.len(), places, shift);
     let mut rc = Decoder::new(coded)?;
     let mut o = 0;
@@ -772,7 +776,7 @@ fn encode_with_block(reads: &[&[u8]], block: usize) -> Option<Vec<u8>> {
     let mut out = vec![VERSION, alphabet.len() as u8];
     out.extend_from_slice(&alphabet);
     out.extend_from_slice(&lengths);
-    out.extend_from_slice(&places);
+    places.iter().for_each(|start| out.extend_from_slice(&start.to_le_bytes()));
     out.push(shift as u8);
     out.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
     for (b, (bytes, crc)) in blocks.iter().zip(&coded) {
@@ -814,8 +818,9 @@ pub fn decode(mut data: &[u8], lens: &[usize]) -> io::Result<Vec<u8>> {
     }
     let alphabet = take(&mut data, k)?;
     let tree = Tree::of_lengths(take(&mut data, k)?).ok_or_else(|| corrupt("bad order of the decisions"))?;
-    // Any 15 bytes say where 15 places start.
-    let places: [u8; PLACES - 1] = take(&mut data, PLACES as u64 - 1)?.try_into().unwrap();
+    // Any 15 numbers say where 15 places start.
+    let starts = take(&mut data, 2 * (PLACES as u64 - 1))?;
+    let places: [u16; PLACES - 1] = std::array::from_fn(|i| u16::from_le_bytes([starts[2 * i], starts[2 * i + 1]]));
     let shift = take(&mut data, 1)?[0] as u32;
     if shift > MAX_SHIFT {
         return Err(corrupt("bad step of the jumps"));
@@ -1020,7 +1025,7 @@ mod tests {
         assert_eq!(starts, [1, 2, 3, 5, 8, 12, 17, 22, 27, 32, 37, 42, 47, 52, 57]);
         let table = place_table(&starts);
         assert_eq!(&table[..13], &[0, 1, 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6]);
-        assert_eq!((table[61], table[62], table[255]), (15, 15, 15));
+        assert_eq!((table[61], table[62], table[511]), (15, 15, 15));
         // A long read among them, with under 1% of the qualities, does not
         // stretch the parts; long reads alone do.
         let long = vec![b'I'; 500];
@@ -1028,7 +1033,7 @@ mod tests {
         mixed.push(&long);
         assert_eq!(places_of(&mixed), [1, 2, 3, 5, 8, 12, 17, 22, 27, 32, 37, 42, 47, 52, 57]);
         let many: Vec<&[u8]> = vec![&long; 20];
-        assert_eq!(places_of(&many), [1, 2, 3, 5, 8, 12, 36, 60, 85, 109, 134, 158, 182, 207, 231]);
+        assert_eq!(places_of(&many), [1, 2, 3, 5, 8, 12, 60, 109, 158, 207, 256, 304, 353, 402, 451]);
         // Short reads, and none at all: the parts are one position at least.
         let short = vec![b'I'; 8];
         assert_eq!(places_of(&[&short[..]]), [1, 2, 3, 5, 8, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
@@ -1065,11 +1070,12 @@ mod tests {
         };
         for shift in [0u32, 2, 6, MAX_SHIFT] {
             let (coded, crc) = encode_block(k, &number, &tree, &rule, shift, &refs);
-            let with = |shift: u32| [&rule[..], &[shift as u8]].concat();
+            let places: Vec<u8> = rule.iter().flat_map(|start| start.to_le_bytes()).collect();
+            let with = |shift: u32| [&places[..], &[shift as u8]].concat();
             assert_eq!(decode(&header(VERSION, &with(shift), &coded, crc), &lens).unwrap(), data.concat());
             assert!(decode(&header(VERSION, &with(if shift == 2 { 3 } else { 2 }), &coded, crc), &lens).is_err());
             assert!(decode(&header(VERSION, &with(MAX_SHIFT + 1), &coded, crc), &lens).is_err());
-            assert!(decode(&header(VERSION, &rule, &coded, crc), &lens).is_err());
+            assert!(decode(&header(VERSION, &places, &coded, crc), &lens).is_err());
             for version in [0, VERSION - 1, VERSION + 1] {
                 let other = decode(&header(version, &with(shift), &coded, crc), &lens);
                 assert!(other.unwrap_err().to_string().contains("unknown format version"));
@@ -1097,8 +1103,8 @@ mod tests {
         // What the encoder writes: the places and the step that code the
         // sample smallest, and the stream comes back.
         let coded = encode(&refs).unwrap();
-        let places = &coded[2 + 2 * alphabet.len()..][..PLACES - 1];
-        let shift = coded[2 + 2 * alphabet.len() + PLACES - 1] as u32;
+        let places: Vec<u16> = coded[2 + 2 * alphabet.len()..][..2 * (PLACES - 1)].chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let shift = coded[2 + 2 * alphabet.len() + 2 * (PLACES - 1)] as u32;
         assert_eq!(coded[0], VERSION);
         assert_eq!(shift, step_of(alphabet.len(), 100));
         assert_eq!((step_of(6, 21), step_of(6, 62), step_of(8, 150), step_of(38, 150), step_of(38, 31)), (1, 2, 2, 3, 1));
@@ -1107,13 +1113,14 @@ mod tests {
         let fitted = learned_places(alphabet.len(), &number, &sample).unwrap();
         assert!(fitted.contains(&40), "{fitted:?}");
         assert!(places == fitted || places == places_of(&refs));
+        assert_eq!(places.len(), PLACES - 1);
         let lens: Vec<usize> = data.iter().map(|r| r.len()).collect();
         assert_eq!(decode(&coded, &lens).unwrap(), data.concat());
         // Reads too short to fill 16 places keep the rule's.
         let short: Vec<&[u8]> = refs.iter().map(|r| &r[..15]).collect();
         assert_eq!(learned_places(alphabet.len(), &number, &short), None);
         let coded = encode(&short).unwrap();
-        assert_eq!(&coded[2 + 2 * coded[1] as usize..][..PLACES - 1], &places_of(&short));
+        assert_eq!(coded[2 + 2 * coded[1] as usize..][..2 * (PLACES - 1)], places_of(&short).iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
         // No reads, and reads without qualities.
         assert_eq!(learned_places(0, &number, &[]), None);
         assert_eq!(decode(&encode(&[]).unwrap(), &[]).unwrap(), b"");

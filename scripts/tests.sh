@@ -87,7 +87,9 @@ echo "=== small cases"
 printf '@r1\n\n+\n\n' > zerolen.fastq
 printf '@r1\nACGT\n+\nIIII\n@r2\n\n+\n\n@r3\nGG\n+\n#I\n' > mixedzero.fastq
 printf '@r1\nACGTACGTACGTACGTACGTACGTAC\n+\nIIIIIIIIIIIIIIIIIIIIIIIIII\n@r2\nTTTTACGTACGTACGTACGTACGTACGG\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIII' > nofinalnl.fastq
-printf '@r1 x\r\nACGTNNACGT\r\n+\r\nIIII##IIII\r\n@r2\r\nGGGGNCCCC\r\n+\r\nABCDEFGHI\r\n' > crlf.fastq
+# Lines that end in CR, but not the first: every byte is kept. (A file whose
+# first line ends with CR LF loses its CRs: the case of mis_dos below.)
+printf '@r1 x\nACGTNNACGT\r\n+\r\nIIII##IIII\r\n@r2\r\nGGGGNCCCC\r\n+\r\nABCDEFGHI\r\n' > crlf.fastq
 # Reads of 40 bases: long enough to be reordered and merged (shorter than 35
 # and a block keeps its order; see "short reads" below).
 x5() { printf "$1%.0s" 1 2 3 4 5; }
@@ -126,12 +128,21 @@ printf '@a\n%s\n+\n%s\n@b\n%s\n+\n%s\n@c\n%s\n+\n%s\n@d\n%s\n+\n%s\n' "$r1" "$(q
 # block is not one of short reads and goes through sorting and merging.
 l40=$(x5 ACGTTGCA); q40=$(x5 IIIIHHHH)
 for c in zerolen mixedzero nofinalnl nlower at manysym; do { printf '@long\n%s\n+\n%s\n' "$l40" "$q40"; cat $c.fastq; } > ${c}_long.fastq; done
-{ printf '@long\r\n%s\r\n+\r\n%s\r\n' "$l40" "$q40"; cat crlf.fastq; } > crlf_long.fastq
+{ printf '@long\n%s\r\n+\r\n%s\r\n' "$l40" "$q40"; cat crlf.fastq; } > crlf_long.fastq
 { printf '@long\n%s\r\n+\n%s\n' "$l40" "$q40"; cat mixedeol.fastq; } > mixedeol_long.fastq
 # IDs that end in a tag of 8 random bases, new in every read (a UMI).
 awk -v L="$l40" -v Q="$q40" 'BEGIN { srand(9); for (i = 0; i < 3000; i++) { t = ""; for (j = 0; j < 8; j++) t = t substr("ACGT", 1 + int(rand() * 4), 1)
   if (i % 400 == 3) t = substr(t, 1, 2) "N" substr(t, 4)
   printf "@NS5:9:HG3:1:11101:%d:%d 2:N:0:ATCTCAGG %s\n%s\n+\n%s\n", int(rand() * 20000), 1000 + i, t, L, Q } }' > tagids.fastq
+# Names of a patterned flow cell: x takes one value in 18 or 19 and y goes
+# up in steps of 15 or 16, and stays for a few reads. freeids: the same with
+# x anywhere.
+awk -v L="$l40" -v Q="$q40" 'BEGIN { srand(11); y = 1000; for (i = 0; i < 30000; i++) { k = int(rand() * 1700)
+  if (rand() < 0.2) y += 15 + int(rand() * 2) + 31 * int(rand() * 3)
+  if (i % 9000 == 8999) y = 1000
+  printf "@A00519:593:HNW3FDSXY:1:%d:%d:%d 1:N:0:GGTCAATA\n%s\n+\n%s\n", 1101 + int(i / 9000), 1000 + k * 18 + int(k * 3 / 4), y, L, Q } }' > gridids.fastq
+awk -v L="$l40" -v Q="$q40" 'BEGIN { srand(11); for (i = 0; i < 30000; i++)
+  printf "@A00519:593:HNW3FDSXY:1:1101:%d:%d 1:N:0:GGTCAATA\n%s\n+\n%s\n", 1000 + int(rand() * 31000), 1000 + i, L, Q }' > freeids.fastq
 # Reads of 60 bases along a small genome. Every eighth one runs into an
 # adapter (TruSeq, with index and flow cell primer), which takes the rest of
 # the read: from base 0, 7, 14, ... 49 on; from 49 on only 11 bases of it fit.
@@ -148,7 +159,7 @@ adapt_reads() { # adapt_reads <read length> <junk>
       q = sprintf("%" length(r) "s", ""); gsub(/ /, "I", q); printf "@r%d\n%s\n+\n%s\n", i, r, q } }'
 }
 adapt_reads 60 "" > adapt.fastq
-sed 's/$/\r/' adapt.fastq > adapt_crlf.fastq
+sed '2,$s/$/\r/' adapt.fastq > adapt_crlf.fastq
 adapt_reads 60 BDEFHIJKLMOPQRSUVWXY > adapt17.fastq
 adapt_reads 30 "" > adapt_short.fastq
 # Reads with wrong bases: 400 reads of 60 bases, each 7 bases further on in a
@@ -309,6 +320,20 @@ ok $((st + $?)) "FASTQ output of many blocks is the same text as of one block: s
 "$F" -b 3000 -o tagids.sorted.fqz tagids.fastq 2> tagids.sorted.err && "$F" -d tagids.sorted.fqz 2> /dev/null | cmp -s - tagids.fastq &&
   [ "$(tar tf tagids.sorted.fqz | grep -c '^a.*/contigmx.raw$')" -gt 20 ]
 ok $? "reads that all share their key: the run is cut into parts, and comes back"
+# idversion <archive> <member>: the first byte of its ID stream, which says
+# what the columns may hold (3: some column holds ranks).
+idversion() { tar xOf "$1" "$2" | zstd -dc | od -An -v -t u1 -N 1 | tr -d ' '; }
+"$F" -o gridids.fqz gridids.fastq 2> /dev/null && "$F" -d gridids.fqz 2> /dev/null | cmp -s - gridids.fastq &&
+  "$F" -o freeids.fqz freeids.fastq 2> /dev/null && "$F" -d freeids.fqz 2> /dev/null | cmp -s - freeids.fastq &&
+  [ "$(idversion gridids.fqz nametok.zst)" = 3 ] && [ "$(idversion freeids.fqz nametok.zst)" = 1 ] &&
+  [ "$(tar tvf gridids.fqz | awk '$6 == "nametok.zst" { print $3 }')" -lt "$(($(tar tvf freeids.fqz | awk '$6 == "nametok.zst" { print $3 }') * 9 / 10))" ]
+ok $? "IDs of a patterned flow cell: the coordinates go as ranks, free coordinates do not, and both come back"
+"$F" -b 30000 -o gridids.blocks.fqz gridids.fastq 2> /dev/null && "$F" -d gridids.blocks.fqz 2> /dev/null | cmp -s - gridids.fastq &&
+  [ "$(idversion gridids.blocks.fqz b00000/nametok.zst)" = 1 ] &&
+  "$F" -b 2M -o gridids.parts.fqz gridids.fastq 2> /dev/null && "$F" -d gridids.parts.fqz 2> /dev/null | cmp -s - gridids.fastq &&
+  [ "$(idversion gridids.parts.fqz b00000/nametok.zst)" = 3 ] &&
+  "$F" -t 1 -o gridids.t1.fqz gridids.fastq 2> /dev/null && cmp -s gridids.t1.fqz gridids.fqz
+ok $? "IDs of a patterned flow cell in blocks: ranks in large blocks; a few IDs do not pay for the list of their numbers; the archive does not depend on -t"
 # Blocks of short reads and blocks of long ones in one file.
 cat tags.fastq adapt.fastq tags.fastq > shortlong.fastq
 "$F" -b 20000 -o shortlong.fqz shortlong.fastq 2> /dev/null && "$F" -d shortlong.fqz 2> /dev/null | cmp -s - shortlong.fastq &&
@@ -601,7 +626,7 @@ done
 ok $((st + $?)) "letters: round trips with -R, -1, -i, sorted parts (-b), other keys and levels; identical with 1 thread; the stream is with the blocks"
 # Where reads are not merged the letters stay in the reads.
 awk 'NR % 4 == 2 { $0 = substr($0, 1, 30) } NR % 4 == 0 { $0 = substr($0, 1, 30) } { print }' lets_all.fastq > lets_short.fastq
-sed 's/$/\r/' lets_all.fastq > lets_crlf.fastq
+sed '2,$s/$/\r/' lets_all.fastq > lets_crlf.fastq
 "$F" -o lets_short.fqz lets_short.fastq 2> lets_short.err && "$F" -d lets_short.fqz 2> /dev/null | cmp -s - lets_short.fastq &&
   "$F" -o lets_crlf.fqz lets_crlf.fastq 2> lets_crlf.err && "$F" -d lets_crlf.fqz 2> /dev/null | cmp -s - lets_crlf.fastq &&
   ! tar tf lets_short.fqz | grep -q letters && ! tar tf lets_crlf.fqz | grep -q letters && ! grep -q "stored as A" lets_short.err lets_crlf.err
@@ -703,10 +728,34 @@ cmfqz() { # cmfqz <dir> <command that changes contigmx.raw> <archive>
 cmfqz cm1 'n=$(($(stat -c %s contigmx.raw) * 3 / 4)); { head -c $n contigmx.raw; printf "\\$(printf %03o $(( ($(od -An -tu1 -j $n -N 1 contigmx.raw) + 1) % 256 )))"; tail -c +$((n + 2)) contigmx.raw; } > s' cmbyte.fqz
 rejects cmbyte.fqz "contigmx.raw: contig stream" "a changed byte in the coded contigs"
 cmfqz cm2 'head -c 30 contigmx.raw > s' cmcut.fqz; rejects cmcut.fqz "contigmx.raw: contig stream: ends too early" "coded contigs that are cut off"
-cmfqz cm3 '{ printf "\003"; tail -c +2 contigmx.raw; } > s' cmv3.fqz; rejects cmv3.fqz "contigmx.raw: contig stream: unknown format version" "coded contigs of an unknown version"
-cmfqz cm3b '{ printf "\001"; tail -c +2 contigmx.raw; } > s' cmv1.fqz; rejects cmv1.fqz "contigmx.raw: contig stream: unknown format version" "coded contigs of the version before (a line began in other contexts)"
-[ "$(tar xOf misclean.fqz contigmx.raw | od -An -tu1 -N 1 | tr -d ' ')" = 2 ]
-ok $? "coded contigs are version 2"
+cmfqz cm3 '{ printf "\004"; tail -c +2 contigmx.raw; } > s' cmv3.fqz; rejects cmv3.fqz "contigmx.raw: contig stream: unknown format version" "coded contigs of an unknown version"
+cmfqz cm3b '{ printf "\002"; tail -c +2 contigmx.raw; } > s' cmv1.fqz; rejects cmv1.fqz "contigmx.raw: contig stream: unknown format version" "coded contigs of the version before (a place was found by 12 bases, not 14)"
+[ "$(tar xOf misclean.fqz contigmx.raw | od -An -tu1 -N 1 | tr -d ' ')" = 3 ]
+ok $? "coded contigs are version 3"
+# -c: megabytes of contigs coded as one piece. The decoder takes whatever it
+# finds: the number of pieces is in the stream (8 bytes after the version).
+pieces() { tar xOf "$1" contigmx.raw | od -An -v -t u8 -j 1 -N 8 | tr -d ' '; }
+awk 'BEGIN { srand(5); for (i = 0; i < 60000; i++) { s = ""; for (j = 0; j < 150; j++) s = s substr("ACGT", 1 + int(rand() * 4), 1); q = ""; for (j = 0; j < 150; j++) q = q "F"; printf "@p%d\n%s\n+\n%s\n", i, s, q } }' > pieces.fastq
+"$F" -o pieces0.fqz pieces.fastq 2> /dev/null && "$F" -d pieces0.fqz 2> /dev/null | cmp -s - pieces.fastq && [ "$(pieces pieces0.fqz)" = 1 ] &&
+  "$F" -c 8 -o pieces8.fqz pieces.fastq 2> /dev/null && "$F" -d pieces8.fqz 2> /dev/null | cmp -s - pieces.fastq && [ "$(pieces pieces8.fqz)" = 2 ] &&
+  "$F" -c 256 -o pieces256.fqz pieces.fastq 2> /dev/null && "$F" -d pieces256.fqz 2> /dev/null | cmp -s - pieces.fastq &&
+  "$F" -C 8 -o piecesC.fqz pieces.fastq 2> /dev/null && cmp -s pieces0.fqz piecesC.fqz
+ok $? "-c: 9 MB of contigs are one piece by default and two with -c 8, and both come back; -C changes nothing for such reads"
+# -C: the same for reads of single-cell cDNA (the mark is in 200 of the
+# first reads), and there -c changes nothing.
+awk 'BEGIN { srand(6); for (i = 0; i < 100000; i++) { s = i < 200 ? "AAGCAGTGGTATCAACGCAGAG" : ""; while (length(s) < 90) s = s substr("ACGT", 1 + int(rand() * 4), 1); q = ""; for (j = 0; j < 90; j++) q = q "F"; printf "@p%d\n%s\n+\n%s\n", i, s, q } }' > piecesc.fastq
+"$F" -o piecesc0.fqz piecesc.fastq 2> piecesc0.err && "$F" -d piecesc0.fqz 2> /dev/null | cmp -s - piecesc.fastq && [ "$(pieces piecesc0.fqz)" = 1 ] &&
+  grep -q "single-cell cDNA: the sequence is coded in pieces of 128 MB" piecesc0.err &&
+  "$F" -C 8 -o piecesc8.fqz piecesc.fastq 2> piecesc8.err && "$F" -d piecesc8.fqz 2> /dev/null | cmp -s - piecesc.fastq && [ "$(pieces piecesc8.fqz)" = 2 ] &&
+  grep -q "single-cell cDNA: the sequence is coded in pieces of 8 MB" piecesc8.err &&
+  "$F" -c 8 -o piecesc88.fqz piecesc.fastq 2> /dev/null && cmp -s piecesc0.fqz piecesc88.fqz &&
+  "$F" -K 15 -C 8 -o piecesck.fqz piecesc.fastq 2> /dev/null && "$F" -d piecesck.fqz 2> /dev/null | cmp -s - piecesc.fastq && [ "$(pieces piecesck.fqz)" = 2 ]
+ok $? "-C: 9 MB of contigs of single-cell cDNA are one piece by default and two with -C 8, also with -K; -c changes nothing for them"
+"$F" -c 24 -o x.fqz mis.fastq 2> err.txt; st=$?; [ $st = 1 ] && grep -q -- "-c must be 8, 16, 32, 64, 128 or 256" err.txt && [ ! -e x.fqz ] &&
+  { "$F" -C 0 -o x.fqz mis.fastq 2> err.txt; [ $? = 1 ]; } && grep -q -- "-C must be 8, 16, 32, 64, 128 or 256" err.txt && [ ! -e x.fqz ] &&
+  { "$F" -c 8 mis.fastq > /dev/null 2> err.txt; [ $? = 1 ]; } && grep -q -- "-c only applies when writing a .fqz archive" err.txt &&
+  { "$F" -C 8 mis.fastq > /dev/null 2> err.txt; [ $? = 1 ]; } && grep -q -- "-C only applies when writing a .fqz archive" err.txt
+ok $? "-c and -C take the sizes of the list only, and only for an archive"
 cmfqz cm4 '{ head -c 17 contigmx.raw; printf "\000\000\000\000\000\000\004\000"; tail -c +26 contigmx.raw; } > s' cmhuge.fqz
 rejects cmhuge.fqz "contigmx.raw: contig stream: damaged data" "coded contigs that claim to be 2^50 bytes of text"
 cmfqz cm5 '{ head -c 9 contigmx.raw; printf "\000\000\000\000\000\000\004\000"; tail -c +18 contigmx.raw; } > s' cmlines.fqz
@@ -718,6 +767,59 @@ rejects cmmore.fqz "contigmx.raw: contig stream: data after the last block" "cod
 mkdir cm6 && (cd cm6 && tar xf ../oddids.fqz && awk 'NR == 2' ../oddids.fastq | zstd -q > contigs.zst && tar cf ../cmtwice.fqz ./* && listed ../cmtwice.fqz)
 rejects cmtwice.fqz "unknown member contigs.zst" "contigs through zstd, as fqzip once wrote them, are no member"
 "$F" -x -o gone_x.fqz plusname.fastq 2> /dev/null; [ $? = 1 ] && [ ! -e gone_x.fqz ]; ok $? "-x is no option"
+# Single-cell cDNA gets its own k: reads of 75 to 120 bases of which at
+# least 50 of the first 5,000 hold the end of the template-switch oligo.
+# cdna <reads with it> <length>: 5,200 reads, the first of them with it.
+cdna() { awk -v m="$1" -v len="$2" 'BEGIN { srand(11); for (i = 0; i < 5200; i++) { s = i < m ? "AAGCAGTGGTATCAACGCAGAG" : ""; while (length(s) < len) s = s substr("ACGT", 1 + int(rand() * 4), 1); q = ""; for (j = 0; j < len; j++) q = q "F"; printf "@c%d\n%s\n+\n%s\n", i, s, q } }'; }
+cdna 50 90 > cdna50.fastq; cdna 49 90 > cdna49.fastq; cdna 200 150 > cdna150.fastq; cdna 200 60 > cdna60.fastq
+"$F" -o cdna50.fqz cdna50.fastq 2> cdna50.err && "$F" -d cdna50.fqz 2> /dev/null | cmp -s - cdna50.fastq &&
+  grep -q "k=27 chosen for reads of 90 bases of single-cell cDNA" cdna50.err &&
+  "$F" -o cdna49.fqz cdna49.fastq 2> cdna49.err && "$F" -d cdna49.fqz 2> /dev/null | cmp -s - cdna49.fastq &&
+  grep -q "k=15 chosen for reads of 90 bases (" cdna49.err
+ok $? "reads of 90 bases get k=27 when 50 of the first 5,000 hold the mark of single-cell cDNA, and the k of their length (15) when 49 do"
+"$F" -o cdna150.fqz cdna150.fastq 2> cdna150.err && grep -q "k=21 chosen for reads of 150 bases (" cdna150.err &&
+  "$F" -o cdna60.fqz cdna60.fastq 2> cdna60.err && grep -q "k=13 chosen for reads of 60 bases (" cdna60.err &&
+  "$F" -K 19 -o cdna19.fqz cdna50.fastq 2> cdna19.err && grep -q "k=19 chosen for reads of 90 bases of single-cell cDNA" cdna19.err && grep -q "^fqzip: k=19 " cdna19.err &&
+  "$F" -d cdna19.fqz 2> /dev/null | cmp -s - cdna50.fastq &&
+  "$F" -k 19 -o cdna19k.fqz cdna50.fastq 2> cdna19k.err && grep -q "k=27 chosen for reads of 90 bases of single-cell cDNA" cdna19k.err && cmp -s cdna19k.fqz cdna50.fqz &&
+  "$F" -K 19 -o cdna49K.fqz cdna49.fastq 2> /dev/null && cmp -s cdna49K.fqz cdna49.fqz &&
+  "$F" -k 19 -o cdna49k.fqz cdna49.fastq 2> cdna49k.err && grep -q "^fqzip: k=19 " cdna49k.err && "$F" -d cdna49k.fqz 2> /dev/null | cmp -s - cdna49.fastq
+ok $? "the k of single-cell cDNA is for reads of 75 to 120 bases only; -K sets it and -k does not, and -K changes nothing for other reads"
+# A file whose lines end with CR LF (the first line tells): the CR is not
+# kept, and the archive is that of the same file with LF.
+sed 's/$/\r/' mis.fastq > mis_dos.fastq
+"$F" -o mis_dos.fqz mis_dos.fastq 2> mis_dos.err && grep -q "end with CR LF; the CR is not kept" mis_dos.err &&
+  "$F" -d mis_dos.fqz 2> /dev/null | cmp -s - mis.fastq &&
+  "$F" -o mis_unix.fqz mis.fastq 2> mis_unix.err && cmp -s mis_dos.fqz mis_unix.fqz && ! grep -q "CR LF" mis_unix.err &&
+  { st=0; for b in $(seq 4000 4047); do "$F" -b $b -o mis_dos.b.fqz mis_dos.fastq 2> /dev/null && "$F" -d mis_dos.b.fqz 2> /dev/null | cmp -s - mis.fastq || st=1; done; [ $st = 0 ]; } &&
+  gzip -c mis_dos.fastq | "$F" -b 5000 -f fqz 2> /dev/null | "$F" -d 2> /dev/null | cmp -s - mis.fastq &&
+  "$F" -o mis_dos.plain mis_dos.fastq 2> /dev/null && ! grep -q $'\r' mis_dos.plain &&
+  printf '@a\r\nACGT\r\n+\r\nIIII\r' > endcr.fastq && "$F" -o endcr.fqz endcr.fastq 2> /dev/null && [ "$("$F" -d endcr.fqz 2> /dev/null | tr -d '\n')" = "@aACGT+IIII" ]
+ok $? "a file whose lines end with CR LF comes back with LF, from a file, from gzip on stdin and in blocks of 48 sizes (a CR apart from its LF); a note says so"
+# -s: the reads are taken as single-cell cDNA, whatever they look like.
+"$F" -s -o cdna49s.fqz cdna49.fastq 2> cdna49s.err && grep -q "k=27 chosen for reads of 90 bases taken as single-cell cDNA (-s)" cdna49s.err &&
+  "$F" -d cdna49s.fqz 2> /dev/null | cmp -s - cdna49.fastq &&
+  "$F" -s -o cdna50s.fqz cdna50.fastq 2> /dev/null && cmp -s cdna50s.fqz cdna50.fqz &&
+  "$F" -s -K 19 -o cdna150s.fqz cdna150.fastq 2> cdna150s.err && grep -q "k=19 chosen for reads of 150 bases taken as single-cell cDNA (-s)" cdna150s.err &&
+  "$F" -d cdna150s.fqz 2> /dev/null | cmp -s - cdna150.fastq &&
+  "$F" -s -C 8 -o piecess.fqz pieces.fastq 2> /dev/null && "$F" -d piecess.fqz 2> /dev/null | cmp -s - pieces.fastq && [ "$(pieces piecess.fqz)" = 2 ] &&
+  "$F" -s -o miss.fqz mis.fastq 2> /dev/null && "$F" -d miss.fqz 2> /dev/null | cmp -s - mis.fastq &&
+  { "$F" -s mis.fastq > /dev/null 2> err.txt; [ $? = 1 ]; } && grep -q -- "-s only applies when writing a .fqz archive" err.txt
+ok $? "-s: reads that are not recognized as single-cell cDNA are taken as such (-K and -C hold), and recognized ones are as without it"
+for bad in 0 32; do "$F" -K $bad -o x.fqz mis.fastq 2> err.txt; [ $? = 1 ] && grep -q -- "-K must be between 1 and 31" err.txt && [ ! -e x.fqz ] || false; done
+ok $? "-K takes 1 to 31 only"
+# -v and --version: the name and the version, then the copyright and the
+# licence, on stdout, and nothing is read
+# or written; -h and --help: the options, with both of them.
+v=$("$F" -v < /dev/null 2> err.txt); st=$?
+[ $st = 0 ] && [ ! -s err.txt ] && echo "$v" | head -n 1 | grep -q -x 'fqzip [0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*' && [ "$("$F" --version < /dev/null)" = "$v" ] &&
+  echo "$v" | sed -n 2p | grep -q '^Copyright (c) [0-9]* Daniel Nicorici' && echo "$v" | grep -q 'GNU General Public License, version 3 ' && echo "$v" | grep -q 'NO WARRANTY' &&
+  [ "$("$F" -v -o gone_v.fqz plusname.fastq)" = "$v" ] && [ ! -e gone_v.fqz ]
+ok $? "-v and --version show the name, the version, the copyright and the licence, and do nothing else"
+"$F" -V < /dev/null > /dev/null 2> err.txt; [ $? = 1 ] && grep -q "unknown option -V" err.txt
+ok $? "-V is not an option (the version is -v)"
+[ "$("$F" -h)" = "$("$F" --help)" ] && "$F" -h | grep -q -- '^  -v ' && "$F" -h | grep -q -- '--version' && "$F" -h | grep -q -- '--help'
+ok $? "-h and --help show the same options, -v and --version among them"
 
 echo "=== bad input is rejected"
 rejects crlf.fastq "not a valid .fqz" "a FASTQ given to -d"
@@ -887,36 +989,36 @@ mkdir bad15 && (cd bad15 && tar xf ../tags.fqz && { printf '\003'; tail -c +2 se
 rejects seqcmv3.fqz "short-read stream: unknown format version" "a short-read stream of an unknown version"
 # The same for the qualities, and for an order of decisions that is none
 # (two qualities, one decision each: two decisions for the first fit no tree).
-mkdir bad15q && (cd bad15q && tar xf ../oddids.fqz && { printf '\005'; tail -c +2 qualcm.raw; } > s && mv s qualcm.raw && tar cf ../qualcmv5.fqz ./* && listed ../qualcmv5.fqz)
+mkdir bad15q && (cd bad15q && tar xf ../oddids.fqz && { printf '\006'; tail -c +2 qualcm.raw; } > s && mv s qualcm.raw && tar cf ../qualcmv5.fqz ./* && listed ../qualcmv5.fqz)
 rejects qualcmv5.fqz "quality stream: unknown format version" "a quality stream of an unknown version"
-# Version 4: after the qualities and their decisions, where the places 1 to
-# 15 of a read start, then the step in which the jumps of a read are told
+# Version 5: after the qualities and their decisions, where the places 1 to
+# 15 of a read start (two bytes each, the low one first), then the step in which the jumps of a read are told
 # apart (a power of two). Reads of 80 qualities, all the same (one quality,
 # no decision): no places fit them better than those of the rule (the first
 # position, narrow places, then ten equal parts); the step for reads of 32
 # qualities or more with few distinct ones is 2^2.
-[ "$(tar xOf unrel.fqz qualcm.raw | od -An -v -tu1 -N 20 | tr -s ' \n' ' ')" = " 4 1 73 0 1 2 3 5 8 12 18 25 32 39 46 52 59 66 73 2 " ]
-ok $? "the quality stream is version 4 and says where the places of a read start (reads of 80: 1 2 3 5 8 12 18 ... 73) and the step of the jumps (2)"
+[ "$(tar xOf unrel.fqz qualcm.raw | od -An -v -tu1 -N 35 | tr -s ' \n' ' ')" = " 5 1 73 0 1 0 2 0 3 0 5 0 8 0 12 0 18 0 25 0 32 0 39 0 46 0 52 0 59 0 66 0 73 0 2 " ]
+ok $? "the quality stream is version 5 and says where the places of a read start (reads of 80: 1 2 3 5 8 12 18 ... 73) and the step of the jumps (2)"
 # The step: another one gives other qualities, and the checksum says so; one
 # above 15 is refused. (Tried on the reads below, whose qualities are random:
 # qualities that repeat exactly come out right with any step.)
 qstep() { # qstep <dir> <byte> <archive>
   mkdir "$1" && (cd "$1" && tar xf ../qfit.fqz && k=$(od -An -t u1 -j 1 -N 1 qualcm.raw | tr -d ' ') &&
-    { head -c $((17 + 2 * k)) qualcm.raw; printf "$2"; tail -c +$((19 + 2 * k)) qualcm.raw; } > s &&
+    { head -c $((32 + 2 * k)) qualcm.raw; printf "$2"; tail -c +$((34 + 2 * k)) qualcm.raw; } > s &&
     [ "$(stat -c %s s)" = "$(stat -c %s qualcm.raw)" ] && ! cmp -s s qualcm.raw && mv s qualcm.raw && tar cf "../$3" ./* && listed "../$3")
 }
 # Reads whose qualities change at a position that the rule does not know (30
 # of 60, the rule has 26 and 31): the places are fitted to them.
 awk 'BEGIN { srand(7); for (i = 0; i < 3000; i++) { q = ""; for (j = 0; j < 60; j++) q = q substr(j < 30 ? "FFFFFFFG" : "#$%", 1 + int(rand() * (j < 30 ? 8 : 3)), 1); printf "@r%d\n%s\n+\n%s\n", i, substr("ACGTTGCAAGCTTGACCATGGATCCGTAAGCTAGCTAGGATCCATGGTCAAGCTTGCAACGTACGT", 1, 60), q } }' > qfit.fastq
 "$F" -o qfit.fqz qfit.fastq 2> /dev/null && "$F" -d qfit.fqz 2> /dev/null | cmp -s - qfit.fastq &&
-  tar xOf qfit.fqz qualcm.raw | od -An -v -tu1 -j 12 -N 15 | tr -s ' \n' ' ' | grep -q ' 30 ' && ! tar xOf qfit.fqz qualcm.raw | od -An -v -tu1 -j 12 -N 15 | tr -s ' \n' ' ' | grep -q ' 26 '
+  tar xOf qfit.fqz qualcm.raw | od -An -v -tu1 -j 12 -N 30 | tr -s ' \n' ' ' | grep -q ' 30 ' && ! tar xOf qfit.fqz qualcm.raw | od -An -v -tu1 -j 12 -N 30 | tr -s ' \n' ' ' | grep -q ' 26 '
 ok $? "the places are fitted to the reads where that codes them smaller: a place starts where the qualities change (position 30 of 60)"
 qstep bad15s '\000' qualcmstep.fqz; rejects qualcmstep.fqz "quality stream: checksum does not match" "a quality stream with another step of the jumps than it was coded with"
 qstep bad15u '\020' qualcmstep16.fqz; rejects qualcmstep16.fqz "quality stream: bad step of the jumps" "a quality stream with a step of the jumps above 2^15"
 # Any places are taken: with those of the versions before (16 positions
 # each) in the header the qualities come out wrong, and the checksum says so.
 mkdir bad15p && (cd bad15p && tar xf ../oddids.fqz && k=$(od -An -t u1 -j 1 -N 1 qualcm.raw | tr -d ' ') &&
-  { head -c $((2 + 2 * k)) qualcm.raw; printf '\020\040\060\100\120\140\160\200\220\240\260\300\320\340\360'; tail -c +$((18 + 2 * k)) qualcm.raw; } > s &&
+  { head -c $((2 + 2 * k)) qualcm.raw; printf '\020\000\040\000\060\000\100\000\120\000\140\000\160\000\200\000\220\000\240\000\260\000\300\000\320\000\340\000\360\000'; tail -c +$((33 + 2 * k)) qualcm.raw; } > s &&
   [ "$(stat -c %s s)" = "$(stat -c %s qualcm.raw)" ] && ! cmp -s s qualcm.raw && mv s qualcm.raw && tar cf ../qualcmplaces.fqz ./* && listed ../qualcmplaces.fqz)
 rejects qualcmplaces.fqz "quality stream: checksum does not match" "a quality stream with other places than it was coded with"
 mkdir bad15t && (cd bad15t && tar xf ../oddids.fqz && k=$(od -An -t u1 -j 1 -N 1 qualcm.raw | tr -d ' ') &&
