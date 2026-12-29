@@ -1,5 +1,6 @@
-// This code was written by Claude (Anthropic). The project was directed by Daniel Nicorici.
 // The compression method was designed by Daniel Nicorici.
+// The code was written primarily by Claude (Anthropic) and Gemini (Google).
+// The project was directed by Daniel Nicorici.
 // Copyright (c) 2026 Daniel Nicorici <Daniel.Nicorici@gmail.com>
 
 //! Context-model coding of short reads (barcodes and UMIs, small RNA).

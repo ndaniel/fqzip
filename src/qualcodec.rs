@@ -1,5 +1,6 @@
-// This code was written by Claude (Anthropic). The project was directed by Daniel Nicorici.
 // The compression method was designed by Daniel Nicorici.
+// The code was written primarily by Claude (Anthropic) and Gemini (Google).
+// The project was directed by Daniel Nicorici.
 // Copyright (c) 2026 Daniel Nicorici <Daniel.Nicorici@gmail.com>
 
 //! Context-model coding of quality strings.
@@ -378,7 +379,7 @@ struct Model<const STEP: u32> {
     /// The place of each position in the read.
     places: [u8; POSITIONS],
     k: u32,
-    /// Bits per quality number; a context owns 2^depth counters.
+    /// A context owns 2^depth counters: decision `d` is counter `d - 1`.
     depth: u32,
     q1: u32,
     q2: u32,
@@ -414,9 +415,12 @@ fn step_of(k: usize, length: usize) -> u32 {
     }
 }
 
-/// Bits of the largest of `k` quality numbers, at least one.
+/// Bits for the decisions of a context, at least one: `k` quality numbers
+/// have `k - 1` decisions, which are numbered from 1 and lie at 0 to
+/// `k - 2`. So 33 numbers take 32 counters and not 64 (2.85 M reads of 301
+/// bases with 33 values: 8% less CPU time to decompress, 57.4 to 53.0 s).
 fn depth_of(k: usize) -> u32 {
-    (32 - (k.max(1) as u32 - 1).leading_zeros()).max(1)
+    (32 - (k.max(2) as u32 - 2).leading_zeros()).max(1)
 }
 
 impl<const STEP: u32> Model<STEP> {
@@ -669,16 +673,16 @@ fn encode_block_as<const STEP: u32>(k: usize, number: &[u8; 256], tree: &Tree, p
             if far {
                 if let Some(&(base, q)) = plan.get(i + AHEAD) {
                     let base = base as usize;
-                    fetch(&m.counters, base + 1);
-                    for &(node, _) in tree.way(q).iter().filter(|&&(node, _)| node >= 16) {
-                        fetch(&m.counters, base + node as usize);
+                    fetch(&m.counters, base);
+                    for &(node, _) in tree.way(q).iter().filter(|&&(node, _)| node > 16) {
+                        fetch(&m.counters, base + node as usize - 1);
                     }
                 }
             }
             let (base, q) = plan[i];
             let base = base as usize;
             for &(node, answer) in tree.way(q) {
-                let c = &mut m.counters[base + node as usize];
+                let c = &mut m.counters[base + node as usize - 1];
                 rc.encode(c.p12(), answer as u32);
                 c.update(answer as u32);
             }
@@ -693,6 +697,11 @@ fn decode_block(alphabet: &[u8], tree: &Tree, places: &[u16; PLACES - 1], shift:
 
 #[allow(clippy::too_many_arguments)]
 fn decode_block_as<const STEP: u32>(alphabet: &[u8], tree: &Tree, places: &[u16; PLACES - 1], lens: &[usize], coded: &[u8], crc: u32, out: &mut [u8], shift: u32) -> io::Result<()> {
+    // A block without qualities needs no model (which can be 64 MiB).
+    if out.is_empty() {
+        Decoder::new(coded)?;
+        return if crc32fast::hash(out) == crc { Ok(()) } else { Err(corrupt("checksum does not match")) };
+    }
     let mut m = Model::<STEP>::new(alphabet.len(), places, shift);
     let mut rc = Decoder::new(coded)?;
     let mut o = 0;
@@ -705,7 +714,7 @@ fn decode_block_as<const STEP: u32>(alphabet: &[u8], tree: &Tree, places: &[u16;
                 if tree.single {
                     break 0;
                 }
-                let c = &mut m.counters[base + node];
+                let c = &mut m.counters[base + node - 1];
                 let b = rc.decode(c.p12());
                 c.update(b);
                 let to = tree.next[node][b as usize];
@@ -829,7 +838,8 @@ pub fn decode(mut data: &[u8], lens: &[usize]) -> io::Result<Vec<u8>> {
     if nblocks > data.len() as u64 / 28 {
         return Err(corrupt("bad block count"));
     }
-    let total: usize = lens.iter().sum();
+    // Lengths from a damaged layout may not add up to a number.
+    let total = lens.iter().try_fold(0usize, |sum, &len| sum.checked_add(len)).ok_or_else(|| corrupt("the reads are too long"))?;
     let mut out = vec![0u8; total];
     // (read lengths, coded bytes, CRC, place in the output) of every block.
     let mut jobs = Vec::new();

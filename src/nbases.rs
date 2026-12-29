@@ -1,5 +1,6 @@
-// This code was written by Claude (Anthropic). The project was directed by Daniel Nicorici.
 // The compression method was designed by Daniel Nicorici.
+// The code was written primarily by Claude (Anthropic) and Gemini (Google).
+// The project was directed by Daniel Nicorici.
 
 //! The letters of a block's reads that are not A, C, G or T.
 //!
@@ -188,8 +189,9 @@ pub fn places(stream: &[u8]) -> io::Result<Places> {
         let len = take_varint(&mut rest).ok_or_else(damaged)?.checked_add(1).ok_or_else(damaged)?;
         let (&letter, after) = rest.split_first().ok_or_else(damaged)?;
         rest = after;
-        // A letter that is stored as it is, or an N that is given twice.
-        if is_base(letter) || (letter == b'N' && by_quality.is_some()) {
+        // A letter that is stored as it is, an N that is given twice, or
+        // the end of a line, which is no letter of a sequence.
+        if is_base(letter) || letter == b'\n' || (letter == b'N' && by_quality.is_some()) {
             return Err(damaged());
         }
         let (read, start) = match listed.last() {

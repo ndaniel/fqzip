@@ -1,6 +1,6 @@
 [package]
 name = "fqzip"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Daniel Nicorici <Daniel.Nicorici@gmail.com>"]
 description = "A compressor for FASTQ files"
@@ -12,8 +12,14 @@ license = "GPL-3.0-only"
 flate2 = { version = "1", features = ["zlib-rs"] }
 # CRC-32 for the quality blocks (already a dependency of flate2).
 crc32fast = "1"
+# The search for the end of a line, 16 or 32 bytes at a time.
+memchr = "2"
 # gzp 1.0.1 and thiserror 2.0.12 are the newest that build with Rust 1.75.
-gzp = { version = "=1.0.1", default-features = false, features = ["deflate_rust"] }
+# With libdeflate (a C library, built with the program) a .gz is written
+# in blocks, each a gzip member of its own: 13% less CPU time than through
+# flate2 at the default level and a file 0.3% smaller (9.2 M reads of 62
+# bases decompressed to .gz: 102.8 to 89.8 CPU s, 18.1 to 16.4 s).
+gzp = { version = "=1.0.1", default-features = false, features = ["deflate_rust", "libdeflate"] }
 thiserror = "=2.0.12"
 zstd = { version = "0.13", features = ["zstdmt"] }
 tar = { version = "0.4", default-features = false }

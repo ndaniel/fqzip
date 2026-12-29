@@ -1,5 +1,6 @@
-// This code was written by Claude (Anthropic). The project was directed by Daniel Nicorici.
 // The compression method was designed by Daniel Nicorici.
+// The code was written primarily by Claude (Anthropic) and Gemini (Google).
+// The project was directed by Daniel Nicorici.
 // Copyright (c) 2026 Daniel Nicorici <Daniel.Nicorici@gmail.com>
 
 //! Merging of consecutive reads into contigs.
@@ -22,6 +23,11 @@
 //! differs in three or more bases closes the contig and starts a new one. No search is done: the shift
 //! comes from the offsets alone. Because the overlap is always checked,
 //! whatever the offsets say, every read can be cut out of its contig again.
+//!
+//! When a contig of reads is closed, each of its places gets the base that
+//! most of its reads have there (`Settling`), and the differences of its
+//! reads are noted again against that. Until then the contig has the bases
+//! of the read that came there first, with its errors.
 //!
 //! Optionally a read whose minimizer lies on the other strand is first
 //! reverse-complemented ("flipped"), so that both strands of a region end up
@@ -82,17 +88,25 @@ const VERSION_FLIPS: u8 = 2;
 const VERSION_TAILS: u8 = 3;
 const VERSION_FLIPS_TAILS: u8 = 4;
 
-const MISMATCH_VERSION: u8 = 1;
+const MISMATCH_VERSION: u8 = 2;
 /// A read may differ from its contig in one base only if they overlap in at
 /// least ONE_OVERLAP bases, and in two bases only if they overlap in at least
-/// TWO_OVERLAP: with less, reads that have nothing in common would fit. With
-/// three or more differences the read starts a new contig. A shorter overlap
-/// must agree in every base.
-const ONE_OVERLAP: usize = 17;
-const TWO_OVERLAP: usize = 21;
+/// TWO_OVERLAP: with less, reads that have nothing in common would fit. A
+/// shorter overlap must agree in every base.
+pub const ONE_OVERLAP: usize = 17;
+pub const TWO_OVERLAP: usize = 21;
+/// It may differ in three bases and more, up to MOST_DIFFER, if they overlap
+/// in DIFFER_SPAN bases for each of them; with more differences, or less
+/// overlap, the read starts a new contig. (Reads of 150 and of 301 bases of
+/// a genome, 8 against 2: the archives 2.3% and 1.8% smaller and made in
+/// less time, since fewer contigs go into the further rounds; 12 for 8
+/// gives nothing more. Reads below 48 bases cannot have three.)
+pub const MOST_DIFFER: usize = 8;
+pub const DIFFER_SPAN: usize = 16;
 
 /// A base of a read that lies on a contig although that base differs. A read
-/// has at most two.
+/// is laid with at most MOST_DIFFER; it may have more once its contig has
+/// the bases of the majority of its reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mismatch {
     /// Number of the read, in the order of the layout.
@@ -125,6 +139,19 @@ const COMPLEMENT: [u8; 256] = {
 /// Append the reverse complement of `read` to `out`.
 fn push_flipped(out: &mut Vec<u8>, read: &[u8]) {
     out.extend(read.iter().rev().map(|&c| COMPLEMENT[c as usize]));
+}
+
+/// The lines of `text`, each without its newline; what follows the last
+/// newline is not one of them.
+fn lines_of(text: &[u8]) -> Vec<&[u8]> {
+    let mut start = 0;
+    memchr::memchr_iter(b'\n', text)
+        .map(|end| {
+            let line = &text[start..end];
+            start = end + 1;
+            line
+        })
+        .collect()
 }
 
 fn corrupt(msg: &str) -> io::Error {
@@ -195,11 +222,16 @@ pub fn mismatch_stream(mismatches: &[Mismatch]) -> Vec<u8> {
     let mut out = vec![MISMATCH_VERSION];
     put_varint(&mut out, mismatches.len());
     let (mut gaps, mut places) = (Vec::new(), Vec::new());
-    let mut prev = 0;
+    // The place of a further mismatch of a read is counted from the one
+    // before it: those of a read lie close together, towards its end.
+    let mut prev: Option<&Mismatch> = None;
     for m in mismatches {
-        put_varint(&mut gaps, m.read as usize - prev);
-        put_varint(&mut places, m.at as usize);
-        prev = m.read as usize;
+        put_varint(&mut gaps, (m.read - prev.map_or(0, |p| p.read)) as usize);
+        match prev {
+            Some(p) if p.read == m.read => put_varint(&mut places, (m.at - p.at - 1) as usize),
+            _ => put_varint(&mut places, m.at as usize),
+        }
+        prev = Some(m);
     }
     for section in [gaps, places, mismatches.iter().map(|m| m.base).collect()] {
         put_varint(&mut out, section.len());
@@ -209,7 +241,7 @@ pub fn mismatch_stream(mismatches: &[Mismatch]) -> Vec<u8> {
 }
 
 /// Inverse of `mismatch_stream`, for a layout of `reads` reads.
-fn read_mismatches(data: &[u8], reads: u64) -> io::Result<Vec<Mismatch>> {
+pub fn read_mismatches(data: &[u8], reads: u64) -> io::Result<Vec<Mismatch>> {
     let mut r = Reader { data };
     match r.data.split_first() {
         Some((&MISMATCH_VERSION, rest)) => r.data = rest,
@@ -226,13 +258,16 @@ fn read_mismatches(data: &[u8], reads: u64) -> io::Result<Vec<Mismatch>> {
     for &base in bases {
         let read = gaps.varint().map_err(cut)?.checked_add(prev.map_or(0, |m| m.read as u64)).filter(|&read| read < reads.min(1 << 32));
         let read = read.ok_or_else(|| bad_mismatches("one is for a read that is not there"))? as u32;
-        let at = u32::try_from(places.varint().map_err(cut)?).map_err(|_| bad_mismatches("one lies outside its read"))?;
+        // Those of one read come from left to right: a further one is
+        // counted from the one before it.
+        let at = places.varint().map_err(cut)?;
+        let at = match prev {
+            Some(m) if m.read == read => at.checked_add(m.at as u64 + 1),
+            _ => Some(at),
+        };
+        let at = at.and_then(|at| u32::try_from(at).ok()).ok_or_else(|| bad_mismatches("one lies outside its read"))?;
         if base == b'\n' {
             return Err(bad_mismatches("a base cannot be a line end"));
-        }
-        // Those of one read come from left to right.
-        if prev.map_or(false, |m| m.read == read && m.at >= at) {
-            return Err(bad_mismatches("those of a read are not in order"));
         }
         let m = Mismatch { read, at, base };
         mismatches.push(m);
@@ -261,6 +296,23 @@ pub fn encode(
     tail: &(dyn Fn(usize) -> usize + Sync),
     one_off: &(dyn Fn(usize) -> bool + Sync),
 ) -> Encoded {
+    encode_as(reads, same_group, offset, flip, tail, one_off, true)
+}
+
+/// `encode`, for reads (`majority`: each contig gets the base that most of
+/// its reads have at each place) or for contigs that are laid as reads are
+/// (not then: a contig stands for many reads, and one of several reads has
+/// to agree in every base).
+#[allow(clippy::too_many_arguments)]
+fn encode_as(
+    reads: &[&[u8]],
+    same_group: &(dyn Fn(usize) -> bool + Sync),
+    offset: &(dyn Fn(usize) -> usize + Sync),
+    flip: &(dyn Fn(usize) -> bool + Sync),
+    tail: &(dyn Fn(usize) -> usize + Sync),
+    one_off: &(dyn Fn(usize) -> bool + Sync),
+    majority: bool,
+) -> Encoded {
     // Cut the reads into pieces at group borders and merge the pieces in
     // parallel. No contig crosses a group border, so the result does not
     // depend on where the cuts fall.
@@ -274,7 +326,7 @@ pub fn encode(
         cuts.push(j);
     }
     cuts.push(reads.len());
-    let parts: Vec<Part> = cuts.par_windows(2).map(|w| merge(reads, w[0], w[1], same_group, offset, flip, tail, one_off)).collect();
+    let parts: Vec<Part> = cuts.par_windows(2).map(|w| merge(reads, w[0], w[1], same_group, offset, flip, tail, one_off, majority)).collect();
 
     let mut contigs = Vec::with_capacity(parts.iter().map(|p| p.contigs.len()).sum());
     parts.iter().for_each(|p| contigs.extend_from_slice(&p.contigs));
@@ -322,9 +374,18 @@ fn merge(
     flip: &dyn Fn(usize) -> bool,
     tail: &dyn Fn(usize) -> usize,
     one_off: &dyn Fn(usize) -> bool,
+    majority: bool,
 ) -> Part {
     let mut part = Part::default();
     let mut flipped = Vec::new();
+    // The reads of the open contig, each with where it starts, and where
+    // the mismatches of the contig start in `part.mismatches`.
+    let mut members: Vec<(u32, u32)> = Vec::new();
+    let mut mark = 0usize;
+    let mut settling = Settling::default();
+    // Where a read differs from the open contig, when in more than two bases.
+    let mut differing: Vec<usize> = Vec::new();
+    let flip_of = flip;
     // The open contig is the tail of `part.contigs` from `contig` on.
     // `anchor` is where the group's minimizer starts in it.
     let (mut contig, mut anchor, mut prev_start) = (0usize, 0usize, 0usize);
@@ -363,9 +424,26 @@ fn merge(
                         }
                         true
                     }
+                    Differ::More if one_off(j) => {
+                        differing.clear();
+                        differing.extend((0..overlap).filter(|&p| open[start + p] != read[p]).take(MOST_DIFFER + 1));
+                        let fits = differing.len() <= MOST_DIFFER && overlap >= differing.len() * DIFFER_SPAN;
+                        if fits {
+                            // From left to right in the read as it was given.
+                            if flip {
+                                differing.iter_mut().for_each(|p| *p = read.len() - 1 - *p);
+                                differing.reverse();
+                            }
+                            part.mismatches.extend(differing.iter().map(|&p| Mismatch { read: j as u32, at: p as u32, base: reads[j][p] }));
+                        }
+                        fits
+                    }
                     _ => false,
                 };
                 if fits {
+                    if majority {
+                        members.push((j as u32, start as u32));
+                    }
                     part.contigs.extend_from_slice(&read[overlap..]);
                     put_varint(&mut part.starts, start - prev_start + 1);
                     prev_start = start;
@@ -373,6 +451,12 @@ fn merge(
                     continue;
                 }
             }
+        }
+        if majority {
+            settling.settle(&mut part, contig, &members, mark, reads, flip_of);
+            members.clear();
+            members.push((j as u32, 0));
+            mark = part.mismatches.len();
         }
         if j > from {
             part.contigs.push(b'\n');
@@ -383,10 +467,105 @@ fn merge(
         prev_start = 0;
         put_varint(&mut part.starts, 0);
     }
+    if majority {
+        settling.settle(&mut part, contig, &members, mark, reads, flip_of);
+    }
     if to > from {
         part.contigs.push(b'\n');
     }
     part
+}
+
+/// What `settle` keeps from contig to contig.
+#[derive(Default)]
+struct Settling {
+    /// Per place of the contig, how many reads have A, C, G, T there.
+    counts: Vec<[u16; 4]>,
+    turned: Vec<u8>,
+    places: Vec<usize>,
+}
+
+impl Settling {
+    /// The open contig, which starts at `contig` in `part.contigs` and holds
+    /// the reads `members` (number, start), gets at each place the base that
+    /// most of its reads have there: it had that of the read that came there
+    /// first, with its errors, and every other read over that place then
+    /// differed there. The mismatches of its reads, which start at `mark`,
+    /// are made again. (12.3 M pairs of 150 bases of a genome read 27 times:
+    /// the archive 1.4% smaller, the list of mismatches a fifth shorter, no
+    /// more CPU time; 2.85 M pairs of 301 bases: 0.6% smaller.)
+    /// Nothing changes for a contig of one or two reads, or one that holds
+    /// another letter than A, C, G, T.
+    fn settle(&mut self, part: &mut Part, contig: usize, members: &[(u32, u32)], mark: usize, reads: &[&[u8]], flip: &dyn Fn(usize) -> bool) {
+        if members.len() < 3 {
+            return;
+        }
+        const CODE: [u8; 256] = {
+            let mut t = [4u8; 256];
+            t[b'A' as usize] = 0;
+            t[b'C' as usize] = 1;
+            t[b'G' as usize] = 2;
+            t[b'T' as usize] = 3;
+            t
+        };
+        let text = &mut part.contigs[contig..];
+        self.counts.clear();
+        self.counts.resize(text.len(), [0; 4]);
+        for &(j, start) in members {
+            let j = j as usize;
+            let mut read = reads[j];
+            if flip(j) {
+                self.turned.clear();
+                push_flipped(&mut self.turned, read);
+                read = &self.turned;
+            }
+            for (count, &c) in self.counts[start as usize..].iter_mut().zip(read) {
+                match CODE[c as usize] {
+                    4 => return,
+                    code => count[code as usize] = count[code as usize].saturating_add(1),
+                }
+            }
+        }
+        let mut changed = false;
+        for (c, count) in text.iter_mut().zip(&self.counts) {
+            let now = CODE[*c as usize] as usize;
+            if now == 4 {
+                return;
+            }
+            // The base stays unless another has more reads.
+            let best = (0..4).fold(now, |best, b| if count[b] > count[best] { b } else { best });
+            if best != now {
+                *c = b"ACGT"[best];
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        part.mismatches.truncate(mark);
+        let text = &part.contigs[contig..];
+        for &(j, start) in members {
+            let j = j as usize;
+            let flip = flip(j);
+            let mut read = reads[j];
+            if flip {
+                self.turned.clear();
+                push_flipped(&mut self.turned, read);
+                read = &self.turned;
+            }
+            let on = &text[start as usize..start as usize + read.len()];
+            if on == read {
+                continue;
+            }
+            // From left to right in the read as it was given.
+            self.places.clear();
+            self.places.extend((0..read.len()).filter(|&p| on[p] != read[p]).map(|p| if flip { read.len() - 1 - p } else { p }));
+            if flip {
+                self.places.reverse();
+            }
+            part.mismatches.extend(self.places.iter().map(|&at| Mismatch { read: j as u32, at: at as u32, base: reads[j][at] }));
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -530,7 +709,7 @@ pub fn decode<'a>(contigs: &'a [u8], layout: &[u8], tails: &[u8], mismatches: &[
         }
         match step {
             0 => {
-                let end = rest.iter().position(|&c| c == b'\n').ok_or_else(|| corrupt("too few contigs"))?;
+                let end = memchr::memchr(b'\n', rest).ok_or_else(|| corrupt("too few contigs"))?;
                 contig = &rest[..end];
                 rest = &rest[end + 1..];
                 start = 0;
@@ -606,6 +785,17 @@ struct Placed {
     tail: usize,
 }
 
+/// What the order of the contigs follows (`lone_last`).
+pub enum Follow<'a> {
+    /// The mates: the reads of the two files of a pair, stored together.
+    /// The function gives the read that is the mate of a read, if any.
+    Mates(&'a (dyn Fn(usize) -> Option<usize> + Sync)),
+    /// What the contigs have in common: one file with much contig text.
+    Alike,
+    /// Nothing: they stay in the order of the hash.
+    Nothing,
+}
+
 /// Put the reads that are alone in their contig last, in the order of
 /// `rank` (their number in the file), and their contigs with them. Such a
 /// read gains nothing from where the sorting put it, and in file order its
@@ -623,10 +813,14 @@ struct Placed {
 /// reads are. (Measured on four files: archives 0.08% to 1.2% smaller, as
 /// much as one strand alone (-R) gains where the reads are of one strand,
 /// without what it loses where they are of both.)
-pub fn lone_last(first: Encoded, rank: &(dyn Fn(usize) -> u64 + Sync), tail: &dyn Fn(usize) -> usize) -> (Encoded, Vec<u32>, usize) {
+pub fn lone_last(
+    first: Encoded,
+    rank: &(dyn Fn(usize) -> u64 + Sync),
+    tail: &dyn Fn(usize) -> usize,
+    follow: Follow,
+) -> (Encoded, Vec<u32>, usize) {
     const OWN: &str = "a layout made here is valid";
-    let mut lines: Vec<&[u8]> = first.contigs.split(|&c| c == b'\n').collect();
-    lines.pop(); // what follows the last newline
+    let lines = lines_of(&first.contigs);
     // Per read: its step, its length, has it a tail, is it flipped, its contig.
     let mut layout = Layout::open(&first.layout).expect(OWN);
     let reads = layout.n as usize;
@@ -680,6 +874,13 @@ pub fn lone_last(first: Encoded, rank: &(dyn Fn(usize) -> u64 + Sync), tail: &dy
         }
         from = to;
     }
+    let moved = !matches!(follow, Follow::Nothing);
+    (order, lone) = match follow {
+        Follow::Mates(mate) => follow_mates(order, lone, &size, &|j| entries[j as usize].4, mate),
+        Follow::Alike => follow_alike(order, lone, &size, &|j| entries[j as usize].4, &lines),
+        Follow::Nothing => (order, lone),
+    };
+    let last = lone.len();
     order.extend_from_slice(&lone);
     let mut contigs = Vec::with_capacity(first.contigs.len());
     let mut part = Part::default();
@@ -701,19 +902,251 @@ pub fn lone_last(first: Encoded, rank: &(dyn Fn(usize) -> u64 + Sync), tail: &dy
         part.flips.push(flipped);
     }
     let layout = layout_of(reads, &[part]);
-    // A read that is alone has no mismatch; the others keep their order,
-    // but for those of a contig that was turned. Where a mismatch is in its
-    // read is counted in the read as it is in the file, so that stays.
+    // A read that is alone has no mismatch; the others have a new order
+    // where contigs were turned or moved. Where a mismatch is in its read
+    // is counted in the read as it is in the file, so that stays.
     let mut mismatches = first.mismatches;
     if !mismatches.is_empty() {
         let mut new_place = vec![0u32; reads];
         order.iter().enumerate().for_each(|(new, &old)| new_place[old as usize] = new as u32);
         mismatches.iter_mut().for_each(|m| m.read = new_place[m.read as usize]);
-        if turned.contains(&true) {
+        if moved || turned.contains(&true) {
             mismatches.par_sort_unstable_by_key(|m| (m.read, m.at));
         }
     }
-    (Encoded { contigs, layout, mismatches, merged: first.merged }, order, reads - together)
+    (Encoded { contigs, layout, mismatches, merged: first.merged }, order, last)
+}
+
+/// Two contigs are alike if both hold the same piece of LINK_K bases, on
+/// either strand. Of all such pieces one in LINK_EVERY is looked at, picked
+/// by a hash, so the same ones in every contig. A piece that more than
+/// LINK_MOST contigs hold is a repeat and says nothing. (12.3 M reads of
+/// 150 bases of a genome read 13 times, the archive in MB: one piece in 8
+/// 215.5, in 16 215.7, in 32 217.2, in 64 220.5; of 21 bases 216.3, of 27
+/// 215.7, of 31 215.8; held by at most 4 contigs 216.0, 16 215.7, 64 215.8.)
+const LINK_K: usize = 27;
+const LINK_EVERY: u64 = 16;
+const LINK_MOST: usize = 16;
+/// The pieces that a read which is alone must share with the contig that
+/// leads to it, to be written after it. One piece says too little: such a
+/// read costs its number, and its qualities are coded a little worse away
+/// from its neighbours in the file. (The same file: 215.7 MB with one,
+/// 216.3 with two, 217.3 with three; 2.85 M reads of 301 bases, which gain
+/// nothing here: 316.3, 315.8, 315.7 MB, and 315.5 with these reads last.)
+const LINK_LONE: u32 = 2;
+
+/// The two bits of a base, or 4 for another letter.
+const TWO_BITS: [u8; 256] = {
+    let mut table = [4u8; 256];
+    table[b'A' as usize] = 0;
+    table[b'C' as usize] = 1;
+    table[b'G' as usize] = 2;
+    table[b'T' as usize] = 3;
+    table
+};
+
+/// The pieces of `line` that are looked at, each as (the piece, `contig`),
+/// added to `out`. Of a piece and its reverse complement the smaller one
+/// stands for both.
+fn picked_pieces(line: &[u8], contig: u32, out: &mut Vec<(u64, u32)>) {
+    let mask = (1u64 << (2 * LINK_K)) - 1;
+    let (mut forward, mut reverse, mut run) = (0u64, 0u64, 0usize);
+    for &base in line {
+        let code = TWO_BITS[base as usize] as u64;
+        if code > 3 {
+            run = 0;
+            continue;
+        }
+        forward = ((forward << 2) | code) & mask;
+        reverse = (reverse >> 2) | ((3 - code) << (2 * (LINK_K - 1)));
+        run += 1;
+        if run >= LINK_K {
+            // One multiplication mixes enough to pick by: this loop is most
+            // of the time of the walk.
+            let piece = forward.min(reverse);
+            if (piece.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % LINK_EVERY == 0 {
+                out.push((piece, contig));
+            }
+        }
+    }
+}
+
+/// The contigs in an order that follows what they have in common: for the
+/// reads of one file. `several`, `lone`, `size`, `contig_of` and what is
+/// returned: as for `follow_mates`. `lines`: the text of each contig.
+///
+/// The contigs are sorted by a hash, so contigs that follow each other have
+/// nothing in common, and the contig coder, which works in blocks, learns
+/// little from one for the next. Contigs that overlap, or are alike, and
+/// were not merged are many where a genome is read deep. So a walk: write a
+/// contig, then go on with a contig that is alike (the one that shares the
+/// most pieces first; the others wait on a stack), until all contigs of
+/// several reads are written. A read that is alone is written when the walk
+/// comes to it over LINK_LONE pieces or more, and not at the end in file
+/// order: it then costs its number in the order stream, and gains more than
+/// that where the reads are many.
+/// (12.3 M reads of 150 bases of a genome read 13 times: the coded contigs
+/// 64.3 -> 50.1 MB, the order 32.9 -> 33.9 MB, the archive 5.6% smaller.)
+/// Nothing in the format changes: any order of the contigs can be read.
+///
+/// The caller asks for this only when the contig text is more than one
+/// block of the contig coder: within a block the coder finds what is alike
+/// wherever it is.
+fn follow_alike(
+    several: Vec<u32>,
+    lone: Vec<u32>,
+    size: &[u32],
+    contig_of: &(dyn Fn(u32) -> u32 + Sync),
+    lines: &[&[u8]],
+) -> (Vec<u32>, Vec<u32>) {
+    const NONE: u32 = u32::MAX;
+    let mut pieces: Vec<(u64, u32)> = lines
+        .par_iter()
+        .enumerate()
+        .fold(Vec::new, |mut out, (c, line)| {
+            picked_pieces(line, c as u32, &mut out);
+            out
+        })
+        .reduce(Vec::new, |mut a, mut b| {
+            a.append(&mut b);
+            a
+        });
+    pieces.par_sort_unstable();
+    // The contigs that hold the same piece, linked each to the next, both ways.
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut from = 0;
+    while from < pieces.len() {
+        let to = from + pieces[from..].iter().take_while(|p| p.0 == pieces[from].0).count();
+        if to - from <= LINK_MOST {
+            for w in pieces[from..to].windows(2).filter(|w| w[0].1 != w[1].1) {
+                pairs.push((w[0].1, w[1].1));
+                pairs.push((w[1].1, w[0].1));
+            }
+        }
+        from = to;
+    }
+    drop(pieces);
+    pairs.par_sort_unstable();
+    // (contig, pieces in common, the other contig), sorted: of the links of
+    // a contig the one with the most in common is the last.
+    let mut links: Vec<(u32, u32, u32)> = Vec::new();
+    for &(a, b) in &pairs {
+        match links.last_mut() {
+            Some(link) if link.0 == a && link.2 == b => link.1 += 1,
+            _ => links.push((a, 1, b)),
+        }
+    }
+    drop(pairs);
+    links.par_sort_unstable();
+    // Where the links of each contig start.
+    let mut links_at = vec![0usize; size.len() + 1];
+    links.iter().for_each(|link| links_at[link.0 as usize + 1] += 1);
+    (0..size.len()).for_each(|c| links_at[c + 1] += links_at[c]);
+
+    let together = several.len();
+    // Where the first read of each contig is: in `several`, or in `lone`
+    // counted on from the end of `several`.
+    let mut first_at = vec![NONE; size.len()];
+    let mut at = 0;
+    while at < together {
+        let c = contig_of(several[at]) as usize;
+        first_at[c] = at as u32;
+        at += size[c] as usize;
+    }
+    lone.iter().enumerate().for_each(|(i, &j)| first_at[contig_of(j) as usize] = (together + i) as u32);
+    let mut placed = vec![false; size.len()];
+    let mut walk: Vec<u32> = Vec::with_capacity(together + lone.len());
+    let mut stack: Vec<u32> = Vec::new();
+    let mut seed = 0;
+    while seed < together {
+        let c = contig_of(several[seed]);
+        seed += size[c as usize] as usize;
+        stack.push(c);
+        while let Some(c) = stack.pop() {
+            if std::mem::replace(&mut placed[c as usize], true) {
+                continue;
+            }
+            let from = first_at[c as usize] as usize;
+            match from >= together {
+                true => walk.push(lone[from - together]),
+                false => walk.extend_from_slice(&several[from..from + size[c as usize] as usize]),
+            }
+            let alike = &links[links_at[c as usize]..links_at[c as usize + 1]];
+            let wanted = |link: &&(u32, u32, u32)| !placed[link.2 as usize] && (link.1 >= LINK_LONE || (first_at[link.2 as usize] as usize) < together);
+            stack.extend(alike.iter().filter(wanted).map(|link| link.2));
+        }
+    }
+    let left: Vec<u32> = lone.into_iter().filter(|&j| !placed[contig_of(j) as usize]).collect();
+    (walk, left)
+}
+
+/// The contigs in an order that follows the mates of their reads: for the
+/// reads of the two files of a pair that are stored together.
+/// `several`: the reads of the contigs of several reads, contig by contig.
+/// `lone`: the reads that are alone, in the order of the file. `size`: the
+/// reads of each contig. `mate(j)`: the read that is the mate of read j, if
+/// it has one. Returns the two lists again: the contigs in their new order,
+/// with the lone reads that now come among them, and the lone reads left.
+///
+/// The contigs are sorted by a hash, so contigs that follow each other have
+/// nothing in common, and the contig coder learns little from the one for
+/// the next. The two reads of a pair come from places a few hundred bases
+/// apart. So a walk: write a contig, then go on with the contig that holds
+/// the mate of one of its reads (of its last read first; the others wait on
+/// a stack), until all contigs of several reads are written. A read that is
+/// alone is written when the walk comes to it from its mate, and not at the
+/// end in file order: it then costs its number in the order stream, and
+/// gains more than that from the contig before it. The contigs that lie
+/// near each other in the genome so come near each other in the text,
+/// where they overlap or are alike. (12.3 M pairs of 150 bases of a genome
+/// read 27 times: the coded contigs 119.6 -> 93.9 MB, the order 48.5 ->
+/// 52.7 MB, the archive 4.7% smaller; the walk takes under a second.)
+/// Nothing in the format changes: any order of the contigs can be read.
+fn follow_mates(
+    several: Vec<u32>,
+    lone: Vec<u32>,
+    size: &[u32],
+    contig_of: &(dyn Fn(u32) -> u32 + Sync),
+    mate: &(dyn Fn(usize) -> Option<usize> + Sync),
+) -> (Vec<u32>, Vec<u32>) {
+    const NONE: u32 = u32::MAX;
+    let together = several.len();
+    // Where the first read of each contig is: in `several`, or in `lone`
+    // counted on from the end of `several`.
+    let mut first_at = vec![NONE; size.len()];
+    let mut at = 0;
+    while at < together {
+        let c = contig_of(several[at]) as usize;
+        first_at[c] = at as u32;
+        at += size[c] as usize;
+    }
+    lone.iter().enumerate().for_each(|(i, &j)| first_at[contig_of(j) as usize] = (together + i) as u32);
+    // For each read of a contig of several reads, the contig of its mate.
+    let mate_contig: Vec<u32> = several.par_iter().map(|&j| mate(j as usize).map_or(NONE, |m| contig_of(m as u32))).collect();
+    let mut placed = vec![false; size.len()];
+    let mut walk: Vec<u32> = Vec::with_capacity(together + lone.len());
+    let mut stack: Vec<u32> = Vec::new();
+    let mut seed = 0;
+    while seed < together {
+        let c = contig_of(several[seed]);
+        seed += size[c as usize] as usize;
+        stack.push(c);
+        while let Some(c) = stack.pop() {
+            if std::mem::replace(&mut placed[c as usize], true) {
+                continue;
+            }
+            let from = first_at[c as usize] as usize;
+            if from >= together {
+                walk.push(lone[from - together]);
+                continue;
+            }
+            let to = from + size[c as usize] as usize;
+            walk.extend_from_slice(&several[from..to]);
+            stack.extend(mate_contig[from..to].iter().filter(|&&m| m != NONE && !placed[m as usize]));
+        }
+    }
+    let left: Vec<u32> = lone.into_iter().filter(|&j| !placed[contig_of(j) as usize]).collect();
+    (walk, left)
 }
 
 /// A second round of merging: the contigs of `first` are sorted by `key` and
@@ -727,8 +1160,7 @@ pub fn again(first: Encoded, key: &(dyn Fn(&[u8]) -> Key + Sync), tail: &dyn Fn(
     const OWN: &str = "a layout made here is valid";
     // The contigs, sorted as the reads were: by minimizer, then so that they
     // follow each other in order of where they start.
-    let mut lines: Vec<&[u8]> = first.contigs.split(|&c| c == b'\n').collect();
-    lines.pop(); // what follows the last newline
+    let lines = lines_of(&first.contigs);
     let keys: Vec<Key> = lines.par_iter().map(|c| key(c)).collect();
     let mut sorted: Vec<u32> = (0..lines.len() as u32).collect();
     sorted.par_sort_unstable_by_key(|&c| {
@@ -760,7 +1192,7 @@ pub fn again(first: Encoded, key: &(dyn Fn(&[u8]) -> Key + Sync), tail: &dyn Fn(
     // read may in the first round: those are then the mismatches of that read. (A read
     // that starts a contig has no mismatch yet.)
     let one_off = |j: usize| alone[sorted[j] as usize].0 != NONE;
-    let second = encode(&as_reads, &|j| key_of(j - 1).hash == key_of(j).hash, &|j| key_of(j).offset, &|j| key_of(j).flip, &|_| 0, &one_off);
+    let second = encode_as(&as_reads, &|j| key_of(j - 1).hash == key_of(j).hash, &|j| key_of(j).offset, &|j| key_of(j).flip, &|_| 0, &one_off, false);
     // The new mismatches, as mismatches of those reads: counted in the read
     // as it is in the file, which is the contig or its reverse complement.
     let mut mismatches = first.mismatches.clone();
@@ -1141,6 +1573,153 @@ mod tests {
     }
 
     #[test]
+    fn a_contig_gets_the_base_that_most_of_its_reads_have() {
+        let mut r = rng(78);
+        let genome: Vec<u8> = (0..200).map(|_| b"ACGT"[(r() % 4) as usize]).collect();
+        let starts: Vec<usize> = (30..58).step_by(3).collect();
+        let other = |c: u8| if c == b'A' { b'C' } else { b'A' };
+        for flipped in [false, true] {
+            let mut reads = pile(&genome, &starts, 40);
+            // The read that starts the contig has an error where eight
+            // other reads lie, and read 4 has one of its own.
+            reads[0][25] = other(reads[0][25]);
+            reads[4][30] = other(reads[4][30]);
+            if flipped {
+                reads.iter_mut().for_each(|x| {
+                    let mut back = Vec::new();
+                    push_flipped(&mut back, x);
+                    *x = back;
+                });
+            }
+            let refs: Vec<&[u8]> = reads.iter().map(|x| x.as_slice()).collect();
+            let offset = |j: usize| 60 - starts[j];
+            let enc = encode(&refs, &|_| true, &offset, &|_| flipped, &|_| 0, &|_| true);
+            assert_eq!(enc.contigs.iter().filter(|&&c| c == b'\n').count(), 1);
+            // The contig is the genome: the error of read 0 is not in it.
+            assert_eq!(&enc.contigs[..enc.contigs.len() - 1], &genome[30..97]);
+            // Reads 0 and 4 differ from it, each in its own base, and no other read does.
+            let at: [u32; 2] = if flipped { [14, 9] } else { [25, 30] };
+            let m = |read: u32, at: u32| Mismatch { read, at, base: reads[read as usize][at as usize] };
+            assert_eq!(enc.mismatches, [m(0, at[0]), m(4, at[1])]);
+            let mut arena = Vec::new();
+            assert_eq!(decode(&enc.contigs, &enc.layout, &[], &mismatch_stream(&enc.mismatches), &mut arena).unwrap(), refs);
+            // Laid as contigs are, the text stays that of the read that came
+            // first, and the eight reads over its error differ from it.
+            let first = encode_as(&refs, &|_| true, &offset, &|_| flipped, &|_| 0, &|_| true, false);
+            assert_eq!(first.mismatches.len(), 9);
+            assert_eq!(decode(&first.contigs, &first.layout, &[], &mismatch_stream(&first.mismatches), &mut arena).unwrap(), refs);
+            // Two reads: none is the majority, and the contig stays.
+            let two = encode(&refs[..2], &|_| true, &offset, &|_| flipped, &|_| 0, &|_| true);
+            assert_eq!(two.mismatches.len(), 1);
+            assert_eq!(two.mismatches[0].read, 1);
+            assert_eq!(decode(&two.contigs, &two.layout, &[], &mismatch_stream(&two.mismatches), &mut arena).unwrap(), &refs[..2]);
+        }
+    }
+
+    #[test]
+    fn the_majority_base_with_tails_and_with_another_letter() {
+        let mut r = rng(79);
+        let genome: Vec<u8> = (0..200).map(|_| b"ACGT"[(r() % 4) as usize]).collect();
+        let starts: Vec<usize> = (30..58).step_by(3).collect();
+        let other = |c: u8| if c == b'A' { b'C' } else { b'A' };
+        let offset = |j: usize| 60 - starts[j];
+        for flipped in [false, true] {
+            // Every third read has a tail of five bases, which is not laid.
+            let mut heads = pile(&genome, &starts, 40);
+            heads[0][25] = other(heads[0][25]);
+            if flipped {
+                heads.iter_mut().for_each(|x| {
+                    let mut back = Vec::new();
+                    push_flipped(&mut back, x);
+                    *x = back;
+                });
+            }
+            let tail = |j: usize| if j % 3 == 0 { 5 } else { 0 };
+            let tails: Vec<u8> = (0..heads.len()).filter(|&j| tail(j) > 0).flat_map(|_| *b"GATTC\n").collect();
+            let whole: Vec<Vec<u8>> = heads.iter().enumerate().map(|(j, x)| [x.as_slice(), &b"GATTC"[..tail(j)]].concat()).collect();
+            let refs: Vec<&[u8]> = heads.iter().map(|x| x.as_slice()).collect();
+            let enc = encode(&refs, &|_| true, &offset, &|_| flipped, &tail, &|_| true);
+            assert_eq!(&enc.contigs[..enc.contigs.len() - 1], &genome[30..97]);
+            assert_eq!(enc.mismatches, [Mismatch { read: 0, at: if flipped { 14 } else { 25 }, base: heads[0][if flipped { 14 } else { 25 }] }]);
+            let mut arena = Vec::new();
+            assert_eq!(decode(&enc.contigs, &enc.layout, &tails, &mismatch_stream(&enc.mismatches), &mut arena).unwrap(), whole);
+        }
+        // A contig with another letter than A, C, G, T stays as it was laid
+        // (fqzip takes such letters out of the reads before; this is for
+        // whoever calls `encode` without doing so). Read 5 brings an N at
+        // the place 84 of the genome, where reads 6 to 9 lie too; the
+        // error of read 0 at 55 stays in the contig, under reads 1 to 8.
+        let mut reads = pile(&genome, &starts, 40);
+        reads[0][25] = other(reads[0][25]);
+        reads[5][39] = b'N';
+        let refs: Vec<&[u8]> = reads.iter().map(|x| x.as_slice()).collect();
+        let enc = encode(&refs, &|_| true, &offset, &|_| false, &|_| 0, &|_| true);
+        assert_eq!(enc.contigs[25], reads[0][25]);
+        assert_eq!(enc.contigs[54], b'N');
+        assert_eq!(enc.mismatches.len(), 8 + 4);
+        let mut arena = Vec::new();
+        assert_eq!(decode(&enc.contigs, &enc.layout, &[], &mismatch_stream(&enc.mismatches), &mut arena).unwrap(), refs);
+    }
+
+    #[test]
+    fn up_to_eight_differing_bases_stay_with_enough_overlap() {
+        let mut r = rng(79);
+        let genome: Vec<u8> = (0..400).map(|_| b"ACGT"[(r() % 4) as usize]).collect();
+        let starts: Vec<usize> = (30..54).step_by(3).collect();
+        let other = |c: u8| if c == b'A' { b'C' } else { b'A' };
+        // Read 3 differs in three bases, read 5 in eight, and the last read,
+        // 7, in nine. Each overlaps the contig in 147 bases.
+        let three = [10usize, 70, 140];
+        let eight: Vec<usize> = (5..147).step_by(20).collect();
+        let nine: Vec<usize> = (0..90).step_by(10).collect();
+        assert_eq!((eight.len(), nine.len()), (MOST_DIFFER, MOST_DIFFER + 1));
+        for flipped in [false, true] {
+            let mut reads = pile(&genome, &starts, 150);
+            for (read, places) in [(3, &three[..]), (5, &eight[..]), (7, &nine[..])] {
+                places.iter().for_each(|&p| reads[read][p] = other(reads[read][p]));
+            }
+            if flipped {
+                reads.iter_mut().for_each(|x| {
+                    let mut back = Vec::new();
+                    push_flipped(&mut back, x);
+                    *x = back;
+                });
+            }
+            let refs: Vec<&[u8]> = reads.iter().map(|x| x.as_slice()).collect();
+            let offset = |j: usize| 60 - starts[j];
+            let enc = encode(&refs, &|_| true, &offset, &|_| flipped, &|_| 0, &|_| true);
+            assert_eq!(enc.contigs.iter().filter(|&&c| c == b'\n').count(), 2, "only read 7 starts a new contig");
+            assert_eq!(enc.merged, reads.len() - 2);
+            // In the read as given, from left to right.
+            let expected: Vec<Mismatch> = [(3u32, &three[..]), (5, &eight[..])]
+                .iter()
+                .flat_map(|&(read, places)| {
+                    let mut at: Vec<usize> = places.iter().map(|&p| if flipped { 149 - p } else { p }).collect();
+                    at.sort_unstable();
+                    at.into_iter().map(move |p| (read, p))
+                })
+                .map(|(read, p)| Mismatch { read, at: p as u32, base: reads[read as usize][p] })
+                .collect();
+            assert_eq!(enc.mismatches, expected);
+            let stream = mismatch_stream(&enc.mismatches);
+            let mut arena = Vec::new();
+            assert_eq!(decode(&enc.contigs, &enc.layout, &[], &stream, &mut arena).unwrap(), refs);
+        }
+        // Three differing bases need 48 bases of overlap: a read that
+        // overlaps the contig in 47 starts a new one, with 48 it stays.
+        for (step, contigs) in [(103usize, 2usize), (102, 1)] {
+            let mut reads = pile(&genome, &[30, 30 + step], 150);
+            [0usize, 20, 40].iter().for_each(|&p| reads[1][p] = other(reads[1][p]));
+            let refs: Vec<&[u8]> = reads.iter().map(|x| x.as_slice()).collect();
+            let offset = |j: usize| [140usize, 140 - step][j];
+            let enc = encode(&refs, &|_| true, &offset, &|_| false, &|_| 0, &|_| true);
+            assert_eq!(enc.contigs.iter().filter(|&&c| c == b'\n').count(), contigs, "an overlap of {} bases", 150 - step);
+            let mut arena = Vec::new();
+            assert_eq!(decode(&enc.contigs, &enc.layout, &[], &mismatch_stream(&enc.mismatches), &mut arena).unwrap(), refs);
+        }
+    }
+
+    #[test]
     fn two_mismatches_stay_and_three_close_the_contig() {
         let mut r = rng(77);
         let genome: Vec<u8> = (0..200).map(|_| b"ACGT"[(r() % 4) as usize]).collect();
@@ -1182,10 +1761,13 @@ mod tests {
             // Without the stream, reads 3 and 8 come back as their contigs have them.
             let plain = decode(&enc.contigs, &enc.layout, &[], &[], &mut arena).unwrap();
             assert!(plain[3] != refs[3] && plain[8] != refs[8] && plain[2] == refs[2]);
-            // The two of read 8 the other way round are refused.
-            let swapped = mismatch_stream(&[enc.mismatches[0], enc.mismatches[2], enc.mismatches[1]]);
-            let err = decode(&enc.contigs, &enc.layout, &[], &swapped, &mut arena).unwrap_err();
-            assert!(err.to_string().contains("not in order"), "{err}");
+            // The second of read 8 is stored as its distance from the first.
+            assert_eq!(stream, [&[MISMATCH_VERSION, 3, 3, 3, 5, 0, 3, at[0] as u8, at[1] as u8, 19, 3][..], &enc.mismatches.iter().map(|m| m.base).collect::<Vec<u8>>()[..]].concat());
+            // One that is counted on past the end of its read is refused.
+            let mut far = stream.clone();
+            far[9] = 40;
+            let err = decode(&enc.contigs, &enc.layout, &[], &far, &mut arena).unwrap_err();
+            assert!(err.to_string().contains("outside its read"), "{err}");
             // Exact merging closes the contig at reads 3, 6 and 8 as well, and
             // reads 4 and 9 differ from the read before them there.
             let exact = encode(&refs, &|_| true, &offset, &|_| flipped, &|_| 0, &|_| false);
@@ -1449,7 +2031,7 @@ mod tests {
             let enc = encode(&heads, &|j| k(j - 1).hash == k(j).hash, &|j| k(j).offset, &|j| k(j).flip, &tail, &|_| true);
             let (before, merged) = (enc.contigs.len(), enc.merged);
             // The number of a read in the "file" is its number in `reads`.
-            let (last, order, lone) = lone_last(enc, &|j| sorted[j] as u64, &tail);
+            let (last, order, lone) = lone_last(enc, &|j| sorted[j] as u64, &tail, if seed % 2 == 0 { Follow::Alike } else { Follow::Nothing });
             assert_eq!((last.contigs.len(), last.merged), (before, merged));
             // No read that is alone is flipped, and of the reads of a contig
             // at most half are.
@@ -1484,10 +2066,44 @@ mod tests {
             let back = decode(&last.contigs, &last.layout, &tails, given, &mut arena).unwrap();
             let expected: Vec<&[u8]> = file.iter().map(|&j| reads[j].as_slice()).collect();
             assert_eq!(back, expected);
-            // Putting them last once more changes nothing.
-            let (again, order2, lone2) = lone_last(Encoded { contigs: last.contigs.clone(), layout: last.layout.clone(), mismatches: last.mismatches.clone(), merged }, &|j| file[j] as u64, &|j| reads[file[j]].len() - cut[file[j]]);
-            assert!(order2.iter().copied().eq(0..n as u32) && lone2 == lone && again.contigs == last.contigs && again.layout == last.layout);
+            // Done once more, it gives the same reads again, in the order it says.
+            let (again, order2, _) = lone_last(Encoded { contigs: last.contigs.clone(), layout: last.layout.clone(), mismatches: last.mismatches.clone(), merged }, &|j| file[j] as u64, &|j| reads[file[j]].len() - cut[file[j]], Follow::Alike);
+            let file2: Vec<usize> = order2.iter().map(|&j| file[j as usize]).collect();
+            let tails: Vec<u8> = file2.iter().filter(|&&j| cut[j] < reads[j].len()).flat_map(|&j| [&reads[j][cut[j]..], b"\n"].concat()).collect();
+            let stream = mismatch_stream(&again.mismatches);
+            let given = if again.mismatches.is_empty() { none } else { &stream[..] };
+            let mut arena = Vec::new();
+            let back = decode(&again.contigs, &again.layout, &tails, given, &mut arena).unwrap();
+            let expected: Vec<&[u8]> = file2.iter().map(|&j| reads[j].as_slice()).collect();
+            assert_eq!(back, expected);
         }
+    }
+
+    #[test]
+    fn contigs_that_are_alike_follow_each_other() {
+        let mut state = 7u64;
+        let mut r = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        let mut random = |n: usize| -> Vec<u8> { (0..n).map(|_| b"ACGT"[(r() % 4) as usize]).collect() };
+        let (x, y) = (random(200), random(200));
+        // Contig 2 overlaps contig 0; the lone read (contig 3) lies in
+        // contig 1, on the other strand. Contig 1 has nothing of 0 and 2.
+        let mut pieces = Vec::new();
+        picked_pieces(&x, 0, &mut pieces);
+        assert!(pieces.len() > 3 && pieces.len() < 40, "about one piece in 16 of 174: {}", pieces.len());
+        let c2 = [&x[60..], &random(60)[..]].concat();
+        let c3 = flipped(&y[30..180]);
+        let lines: Vec<&[u8]> = vec![&x, &y, &c2, &c3];
+        let contig = [0u32, 0, 1, 1, 2, 2, 3];
+        let (walk, left) = follow_alike(vec![0, 1, 2, 3, 4, 5], vec![6], &[2, 2, 2, 1], &|j| contig[j as usize], &lines);
+        assert_eq!((walk, left), (vec![0, 1, 4, 5, 2, 3, 6], vec![]));
+        // Contigs with nothing in common stay as they are, and the lone read is left.
+        let z = random(150);
+        let lines: Vec<&[u8]> = vec![&x, &y, &z, &z[..20]];
+        let (walk, left) = follow_alike(vec![0, 1, 2, 3, 4, 5], vec![6], &[2, 2, 2, 1], &|j| contig[j as usize], &lines);
+        assert_eq!((walk, left), (vec![0, 1, 2, 3, 4, 5], vec![6]));
     }
 
 }

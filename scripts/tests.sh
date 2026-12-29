@@ -24,23 +24,29 @@ ok() { # ok <exit status> <description>
 # zraw <bytes, as for printf> <file>: a stream made by hand.
 zraw() { printf "$1" | zstd -q -c > "$2"; }
 # endraw <reads> <file>: the end member of an archive of one block with so
-# many reads, before the names of the members: the bytes 2 (the version) and
+# many reads, before the names of the members: the bytes 3 (the version) and
 # 1 (one block), then the number as a varint.
-endraw() { printf "$(awk -v n="$1" 'BEGIN { printf "\\002\\001"; for (; n >= 128; n = int(n / 128)) printf "\\%03o", 128 + n % 128; printf "\\%03o", n }')" > "$2"; }
+endraw() { printf "$(awk -v n="$1" 'BEGIN { printf "\\003\\001"; for (; n >= 128; n = int(n / 128)) printf "\\%03o", 128 + n % 128; printf "\\%03o", n }')" > "$2"; }
 # endhead <end member>: its bytes before the names: the version byte and two
 # varints (a varint ends with the first byte below 128).
 endhead() { head -c "$(od -An -v -t u1 "$1" | awk '{ for (i = 1; i <= NF; i++) { k++; if (k > 1 && $i < 128 && ++v == 2) { print k; exit } } }')" "$1"; }
+# crc32 <file>: the CRC-32 of its bytes as eight hexadecimal digits (gzip
+# stores it, lowest byte first, before the length at the end of its output).
+crc32() { gzip -n -c < "$1" | tail -c 8 | head -c 4 | od -An -v -t x1 | awk '{ print $4 $3 $2 $1 }'; }
+# sealed <end member>: with its last line added, the CRC-32 of what it holds.
+sealed() { local c; c=$(crc32 "$1") && echo "$c" >> "$1"; }
 # listed <archive>: the same archive with an end member that names the
-# members it has, as fqzip writes it, and last. For archives put together by
+# members it has, each with the CRC-32 of its bytes, as fqzip writes it, and
+# last. For archives put together by
 # hand from other members than the archive they come from had: fqzip refuses
 # an archive whose members are not the ones its end member names, and such an
 # archive is here to test something else.
 # (The archive is packed anew: tar --delete leaves some archives damaged.)
 listed() {
-  local d end
+  local d end n
   d=$(mktemp -d -p .) || return 1
   end=$(tar tf "$1" | grep -m 1 -x -e blocks.raw -e ./blocks.raw) && tar xOf "$1" "$end" > "$d.old" && tar xf "$1" -C "$d" &&
-    { endhead "$d.old"; tar tf "$1" | grep -v -e '/$' | sed 's|^\./||' | grep -v -x blocks.raw; } > "$d/blocks.raw" &&
+    { endhead "$d.old"; tar tf "$1" | grep -v -e '/$' | sed 's|^\./||' | grep -v -x blocks.raw | while IFS= read -r n; do printf '%s\t%s\n' "$n" "$(crc32 "$d/$n")"; done; } > "$d/blocks.raw" && sealed "$d/blocks.raw" &&
     tar cf "$1" -C "$d" $(tar tf "$1" | grep -v -e '/$' | grep -v -x -e blocks.raw -e ./blocks.raw) blocks.raw && rm -r "$d" "$d.old"
 }
 # ended <archive> <reads> <new archive>: the archive with the end member
@@ -101,7 +107,7 @@ printf '@@odd\nACGT\n+\nIIII\n@\nAC\n+\nII\n' > at.fastq
 {
   for id in 'r_0098' 'r_0099' 'r_0100' 'r_100' '0' '00' '007' '7x' '' '' 'a:1:22:333' 'a:2:22' 'a:2:22:334:x' \
     '18446744073709551615' '18446744073709551616' '123456789012345678901234567890' 'a 1' 'b 1' 'a 1' \
-    $'tab\t1\t2' $'n\xc3\xa4me 1' $'\xff\xfe 2' ' ' '  3  ' 'SRR1.5 HWI:1:1101:4712:2181/1' 'SRR1.6 HWI:1:1101:8571:2191/1'; do
+    $'tab\t1\t2' $'n\xc3\xa4me 1' $'\xff\xfe 2' ' .' '  3  .' 'SRR1.5 HWI:1:1101:4712:2181/1' 'SRR1.6 HWI:1:1101:8571:2191/1'; do
     printf '@%s\n%s\n+\n%s\n' "$id" "$(x5 ACGTTGCA)" "$(x5 IIIIHHHH)"
   done
 } > oddids.fastq
@@ -200,11 +206,11 @@ for c in empty zerolen mixedzero nofinalnl crlf plusname nlower at oddids mixede
       "$F" -b $b -i -o $c.bi.plain $c.fastq 2> /dev/null && [ "$(records < $c.numbered)" = "$(records < $c.bi.plain)" ] || st=1
   done
   ok $st "$c: the same in blocks of 1, 40 and 100 bytes (.fqz, -R, -i, plain)"
-  "$F" -1 -o $c.one.fqz $c.fastq 2> /dev/null && "$F" -d $c.one.fqz 2> /dev/null | cmp -s - <(norm $c.fastq) &&
-    "$F" -1 -R -o $c.oneR.fqz $c.fastq 2> /dev/null && "$F" -d $c.oneR.fqz 2> /dev/null | cmp -s - <(norm $c.fastq) &&
-    "$F" -1 -R -i -o $c.oneRi.fqz $c.fastq 2> /dev/null && "$F" -d $c.oneRi.fqz 2> /dev/null | cmp -s - $c.numbered &&
-    "$F" -1 -R -b 40 -o $c.oneRb.fqz $c.fastq 2> /dev/null && "$F" -d $c.oneRb.fqz 2> /dev/null | cmp -s - <(norm $c.fastq)
-  ok $? "$c: -1 gives back the input (alone, with -R, with -R -i, with -R in blocks of 40 bytes)"
+  "$F" -F -o $c.one.fqz $c.fastq 2> /dev/null && "$F" -d $c.one.fqz 2> /dev/null | cmp -s - <(norm $c.fastq) &&
+    "$F" -F -R -o $c.oneR.fqz $c.fastq 2> /dev/null && "$F" -d $c.oneR.fqz 2> /dev/null | cmp -s - <(norm $c.fastq) &&
+    "$F" -F -R -i -o $c.oneRi.fqz $c.fastq 2> /dev/null && "$F" -d $c.oneRi.fqz 2> /dev/null | cmp -s - $c.numbered &&
+    "$F" -F -R -b 40 -o $c.oneRb.fqz $c.fastq 2> /dev/null && "$F" -d $c.oneRb.fqz 2> /dev/null | cmp -s - <(norm $c.fastq)
+  ok $? "$c: -F gives back the input (alone, with -R, with -R -i, with -R in blocks of 40 bytes)"
 done
 
 echo "=== blocks"
@@ -216,10 +222,36 @@ ok $? "an input smaller than the block size gives the same archive as without -b
   [ "$(tar tf blocks.fqz | tail -n 1)" = blocks.raw ] && [ "$(tar tf blocks.fqz | grep -c '^b.*/sorted.raw$')" -gt 3 ] &&
   ! tar tf blocks.fqz | grep -q -E '^b.*/(order|contig|seqpos)'
 ok $? "a larger input gives sorted parts with the sequences of the whole file, then numbered blocks, and blocks.raw at the end"
-"$F" -b 100 -t 1 -o blocks1.fqz oddids.fastq 2> /dev/null && cmp -s blocks.fqz blocks1.fqz
+"$F" -b 100 -p 1 -o blocks1.fqz oddids.fastq 2> /dev/null && cmp -s blocks.fqz blocks1.fqz
 ok $? "blocks: identical with 1 thread"
 # Blocks that need different streams: CR line ends, named third lines, many
 # quality characters, quality lines of another length, short reads.
+# Spaces at the ends of lines are not kept, on any of the four lines of a
+# record: the output is the file without them, the archive is that of the
+# file without them, and it is said once. Also in blocks, from a pipe, with
+# CR LF (the spaces then stand before the CR), and in the two files of a
+# pair. A tab at the end of a line is no such space and stays.
+awk 'NR % 4 == 1 && NR % 7 == 1 { print $0 "  "; next } NR % 4 == 2 && NR % 5 == 2 { print $0 "   "; next }
+  NR % 4 == 3 && NR % 3 == 0 { print $0 " "; next } NR % 4 == 0 && NR % 11 == 0 { print $0 "    "; next } { print }' tags.fastq > blanks.fastq
+sed 's/$/\r/' blanks.fastq > blanks_crlf.fastq
+st=0
+"$F" -o blanks0.fqz tags.fastq 2> /dev/null && "$F" -o blanks.fqz blanks.fastq 2> /dev/null && cmp -s blanks.fqz blanks0.fqz || st=1
+for b in 1M 2000 777; do
+  for f in blanks blanks_crlf; do
+    "$F" -b $b -o blanks.fqz $f.fastq 2> blanks.err && "$F" -d blanks.fqz 2> /dev/null | cmp -s - tags.fastq &&
+      [ "$(grep -c 'end with spaces' blanks.err)" = 1 ] || st=1
+    "$F" -b $b -f fqz < $f.fastq 2> /dev/null | "$F" -d 2> /dev/null | cmp -s - tags.fastq || st=1
+  done
+done
+head -6000 blanks.fastq > blanks_1.fastq; tail -6000 blanks_crlf.fastq > blanks_2.fastq
+head -6000 tags.fastq > blanks_w1.fastq; tail -6000 tags.fastq > blanks_w2.fastq
+for b in 1M 3000; do
+  "$F" -b $b -1 blanks_1.fastq -2 blanks_2.fastq -o blanks.fqz 2> /dev/null && "$F" -d blanks.fqz -1 blanks_o1 -2 blanks_o2 2> /dev/null &&
+    cmp -s blanks_o1 blanks_w1.fastq && cmp -s blanks_o2 blanks_w2.fastq || st=1
+done
+printf '@r1\t\nACGT\t\n+\t\nIIII\t\n@r2 \t\nGG\n+\nII\n' > tabs.fastq
+"$F" -o tabs.fqz tabs.fastq 2> blanks.err && "$F" -d tabs.fqz 2> /dev/null | cmp -s - tabs.fastq && ! grep -q 'end with spaces' blanks.err || st=1
+ok $st "spaces at the ends of lines are not kept: the output and the archive are those of the file without them (also in blocks, from a pipe, with CR LF, in a pair); tabs stay"
 cat crlf.fastq plusname.fastq manyq.fastq mixedeol.fastq nlower.fastq at.fastq nlower.fastq oddids.fastq > mixedblocks.fastq
 st=0
 "$F" -b 150 -o mixedblocks.fqz mixedblocks.fastq 2> /dev/null && "$F" -d mixedblocks.fqz 2> /dev/null | cmp -s - mixedblocks.fastq || st=1
@@ -288,21 +320,21 @@ ok $st "an input cut off inside a record is rejected, wherever the blocks end"
 echo "=== sequences are sorted over the whole file"
 merged() { sed -n 's/^fqzip: \([0-9]*\) of [0-9]* reads merged.*/\1/p' "$1"; }
 mkdir tmpdir
-# With -1: the further rounds join the contigs of one sorted part only, so
+# With -F: the further rounds join the contigs of one sorted part only, so
 # they do not give the same in parts as in one block.
-"$F" -1 -o adapt.one.fqz adapt.fastq 2> adapt.one.err
-"$F" -1 -b 4000 -T tmpdir -o adapt.sorted.fqz adapt.fastq 2> adapt.sorted.err && "$F" -d -T tmpdir adapt.sorted.fqz 2> /dev/null | cmp -s - adapt.fastq &&
+"$F" -F -o adapt.one.fqz adapt.fastq 2> adapt.one.err
+"$F" -F -b 4000 -T tmpdir -o adapt.sorted.fqz adapt.fastq 2> adapt.sorted.err && "$F" -d -T tmpdir adapt.sorted.fqz 2> /dev/null | cmp -s - adapt.fastq &&
   grep -q " blocks=1[0-9] .*sorted_parts=" adapt.sorted.err && [ -n "$(merged adapt.one.err)" ] && [ "$(merged adapt.sorted.err)" = "$(merged adapt.one.err)" ]
 ok $? "an input of many blocks: as many reads merge as in one block ($(merged adapt.sorted.err) of 400)"
 [ -z "$(ls -A tmpdir)" ]
 ok $? "the temporary files are gone afterwards"
-"$F" -1 -b 4000 -t 1 -o adapt.sorted1.fqz adapt.fastq 2> /dev/null && cmp -s adapt.sorted.fqz adapt.sorted1.fqz &&
-  TMPDIR=$PWD/tmpdir "$F" -1 -b 4000 -o adapt.sorted2.fqz adapt.fastq 2> /dev/null && cmp -s adapt.sorted.fqz adapt.sorted2.fqz
+"$F" -F -b 4000 -p 1 -o adapt.sorted1.fqz adapt.fastq 2> /dev/null && cmp -s adapt.sorted.fqz adapt.sorted1.fqz &&
+  TMPDIR=$PWD/tmpdir "$F" -F -b 4000 -o adapt.sorted2.fqz adapt.fastq 2> /dev/null && cmp -s adapt.sorted.fqz adapt.sorted2.fqz
 ok $? "whole-file sort: identical with 1 thread, and wherever the temporary files are"
-"$F" -b 4000 -R -1 -o adapt.sorted.Rone.fqz adapt.fastq 2> /dev/null && "$F" -d adapt.sorted.Rone.fqz 2> /dev/null | cmp -s - adapt.fastq &&
+"$F" -b 4000 -R -F -o adapt.sorted.Rone.fqz adapt.fastq 2> /dev/null && "$F" -d adapt.sorted.Rone.fqz 2> /dev/null | cmp -s - adapt.fastq &&
   "$F" -b 4000 -i -o adapt.sorted.i.fqz adapt.fastq 2> /dev/null && "$F" -d adapt.sorted.i.fqz 2> /dev/null | cmp -s - adapt.numbered &&
   "$F" -b 4000 -f fqz adapt.fastq 2> /dev/null | "$F" -d 2> /dev/null | cmp -s - adapt.fastq
-ok $? "whole-file sort: with -R -1, with -i, through pipes"
+ok $? "whole-file sort: with -R -F, with -i, through pipes"
 [ "$(tar tf adapt.sorted.fqz | grep -c '/tailcm.raw$')" -ge 1 ] && ! tar tf adapt.sorted.fqz | grep '^b' | grep -q tail
 ok $? "whole-file sort: what was cut off at adapters is with the sorted parts"
 "$F" -b 4000 -T /nonexistent/dir -o x.fqz adapt.fastq 2> err.txt; [ $? = 1 ] && grep -q "temporary file" err.txt && grep -q -- "-T" err.txt
@@ -332,7 +364,7 @@ ok $? "IDs of a patterned flow cell: the coordinates go as ranks, free coordinat
   [ "$(idversion gridids.blocks.fqz b00000/nametok.zst)" = 1 ] &&
   "$F" -b 2M -o gridids.parts.fqz gridids.fastq 2> /dev/null && "$F" -d gridids.parts.fqz 2> /dev/null | cmp -s - gridids.fastq &&
   [ "$(idversion gridids.parts.fqz b00000/nametok.zst)" = 3 ] &&
-  "$F" -t 1 -o gridids.t1.fqz gridids.fastq 2> /dev/null && cmp -s gridids.t1.fqz gridids.fqz
+  "$F" -p 1 -o gridids.t1.fqz gridids.fastq 2> /dev/null && cmp -s gridids.t1.fqz gridids.fqz
 ok $? "IDs of a patterned flow cell in blocks: ranks in large blocks; a few IDs do not pay for the list of their numbers; the archive does not depend on -t"
 # Blocks of short reads and blocks of long ones in one file.
 cat tags.fastq adapt.fastq tags.fastq > shortlong.fastq
@@ -378,13 +410,13 @@ awk 'BEGIN { srand(3); for (i = 0; i < 3000; i++) g = g substr("ACGT", 1 + int(r
     printf "%d\t@t%d\t%s\t+\t%s\n", (i * 7919) % 1000, i, r, q } }' | sort -n | cut -f 2- | tr '\t' '\n' > tiled.fastq
 st=0
 for opt in "" "-R"; do
-  "$F" $opt -o tiled.fqz tiled.fastq 2> /dev/null && "$F" -1 $opt -o tiled.1.fqz tiled.fastq 2> /dev/null &&
+  "$F" $opt -o tiled.fqz tiled.fastq 2> /dev/null && "$F" -F $opt -o tiled.1.fqz tiled.fastq 2> /dev/null &&
     "$F" -d tiled.fqz 2> /dev/null | cmp -s - tiled.fastq && "$F" -d tiled.1.fqz 2> /dev/null | cmp -s - tiled.fastq &&
     [ "$(bases tiled.fqz)" -lt "$(bases tiled.1.fqz)" ] &&
     [ "$(tar tf tiled.1.fqz | grep -v orderup | tr '\n' ' ')" = "$(tar tf tiled.fqz | grep -v orderup | tr '\n' ' ')" ] || st=1
-  echo "  tiled reads${opt:+ with $opt}: $(bases tiled.fqz) bases stored, $(bases tiled.1.fqz) with -1"
+  echo "  tiled reads${opt:+ with $opt}: $(bases tiled.fqz) bases stored, $(bases tiled.1.fqz) with -F"
 done
-ok $st "the further rounds store fewer bases than -1 when contigs overlap, in the same streams (also with -R)"
+ok $st "the further rounds store fewer bases than -F when contigs overlap, in the same streams (also with -R)"
 
 [ "$(tar tf plusname.fqz | grep -E '^(seq|contig)' | tr '\n' ' ')" = "contigmx.raw seqpos.zst " ]
 ok $? "sequences are stored as contigs"
@@ -409,8 +441,8 @@ echo "=== short reads"
 [ "$(members tags.fqz)" = "fqzip nametok.zst seqcm.raw qualcm.raw " ]
 ok $? "reads shorter than 35 bases: kept in their order, one stream from the short-read coder, no order stream"
 "$F" -k 12 -n 3 -o tags.kn.fqz tags.fastq 2> /dev/null && cmp -s tags.fqz tags.R.fqz && cmp -s tags.fqz tags.one.fqz && cmp -s tags.fqz tags.oneR.fqz && cmp -s tags.fqz tags.kn.fqz
-ok $? "short reads: -R, -1, -k and -n change nothing"
-"$F" -t 1 -o tags1.fqz tags.fastq 2> /dev/null && cmp -s tags.fqz tags1.fqz
+ok $? "short reads: -R, -F, -k and -n change nothing"
+"$F" -p 1 -o tags1.fqz tags.fastq 2> /dev/null && cmp -s tags.fqz tags1.fqz
 ok $? "short reads: identical with 1 thread"
 coded=$(tar xOf tags.fqz seqcm.raw | wc -c); zs=$(awk 'NR % 4 == 2' tags.fastq | zstd -19 -q -c | wc -c)
 [ "$coded" -lt "$zs" ]
@@ -444,7 +476,7 @@ ok $? "IDs with a tag that is new in every read: the tags go through the short-r
 coded=$(tar xOf tagids.fqz nametok.zst | wc -c); xzs=$(awk 'NR % 4 == 1' tagids.fastq | xz -9 -c | wc -c)
 [ "$coded" -lt "$xzs" ]
 ok $? "IDs with tags: smaller than xz -9 of the IDs ($coded against $xzs bytes)"
-"$F" -t 1 -o tagids1.fqz tagids.fastq 2> /dev/null && cmp -s tagids.fqz tagids1.fqz
+"$F" -p 1 -o tagids1.fqz tagids.fastq 2> /dev/null && cmp -s tagids.fqz tagids1.fqz
 ok $? "IDs with tags: identical with 1 thread"
 
 echo "=== adapters"
@@ -465,7 +497,7 @@ merged=$(sed -n 's/^fqzip: \([0-9]*\) of 400 reads merged.*/\1/p' adapt.err)
 stored=$(sed -n 's/^fqzip: .* reads merged into contigs; \([0-9]*\) bases stored$/\1/p' adapt.err)
 [ "${merged:-0}" -ge 240 ] && [ "${stored:-99999}" -lt 10000 ]
 ok $? "adapters: the reads that were cut merge with their neighbours ($merged of 400 reads merged, $stored bases in contigs)"
-"$F" -t 1 -o adapt1.fqz adapt.fastq 2> /dev/null && cmp -s adapt.fqz adapt1.fqz
+"$F" -p 1 -o adapt1.fqz adapt.fastq 2> /dev/null && cmp -s adapt.fqz adapt1.fqz
 ok $? "adapters: identical with 1 thread"
 ! members oddids.fqz | grep -q tail && ! members strands.fqz | grep -q tail && ! members tagids.fqz | grep -q tail
 ok $? "no adapter in the reads: nothing is cut, no stream for it"
@@ -487,17 +519,17 @@ ok $? "adapters are left alone where nothing is merged: lines ending in a carria
 # An input of several blocks: the first reads of the file decide.
 cat adapt.fastq tagids.fastq > mixadapt.fastq; cat tagids.fastq adapt.fastq > mixadapt2.fastq
 "$F" -b 100000 -o mixadapt.fqz mixadapt.fastq 2> mixadapt.err && "$F" -d mixadapt.fqz 2> /dev/null | cmp -s - mixadapt.fastq &&
-  "$F" -b 100000 -R -1 -o mixadapt.Rone.fqz mixadapt.fastq 2> /dev/null && "$F" -d mixadapt.Rone.fqz 2> /dev/null | cmp -s - mixadapt.fastq &&
+  "$F" -b 100000 -R -F -o mixadapt.Rone.fqz mixadapt.fastq 2> /dev/null && "$F" -d mixadapt.Rone.fqz 2> /dev/null | cmp -s - mixadapt.fastq &&
   "$F" -b 100000 -o mixadapt2.fqz mixadapt2.fastq 2> /dev/null && "$F" -d mixadapt2.fqz 2> /dev/null | cmp -s - mixadapt2.fastq &&
   grep -q "^fqzip: $cut reads cut where an adapter starts" mixadapt.err && tar tf mixadapt.fqz | grep -q '^a.*/tailcm.raw$' && ! tar tf mixadapt2.fqz | grep -q tail
 ok $? "adapters in an input of several blocks: the first reads of the file say which, for all of it"
 
 echo "=== one or two mismatches"
-differ() { sed -n 's/^fqzip: \([0-9]*\) of the merged reads differ from their contig in one or two bases$/\1/p' "$1"; }
+differ() { sed -n 's/^fqzip: \([0-9]*\) of the merged reads differ from their contig in some bases$/\1/p' "$1"; }
 stored() { sed -n 's/^fqzip: .* reads merged into contigs; \([0-9]*\) bases stored$/\1/p' "$1"; }
-# With -1: these tests are about the first round, where reads are laid on
+# With -F: these tests are about the first round, where reads are laid on
 # contigs; a further round may join contigs that differ, too.
-"$F" -1 -o mis.fqz mis.fastq 2> mis.err; "$F" -1 -o misclean.fqz misclean.fastq 2> misclean.err
+"$F" -F -o mis.fqz mis.fastq 2> mis.err; "$F" -F -o misclean.fqz misclean.fastq 2> misclean.err
 [ "$(members mis.fqz)" = "fqzip nametok.zst contigmx.raw seqpos.zst mismatch.zst qualcm.raw order.zst " ] &&
   [ "$(members misclean.fqz)" = "fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst " ] && [ -z "$(differ misclean.err)" ]
 ok $? "reads that differ from their contig get a stream of their own; reads that do not, none"
@@ -509,26 +541,26 @@ ok $? "a read with one or two wrong bases stays on its contig: $n of the 400 rea
 # How many mismatches are stored: more than reads, since some reads have two.
 zstd -q -d -c < <(tar xOf mis.fqz mismatch.zst) | od -An -v -tu1 | tr -s ' \n' ' ' > mis.stream
 m=$(awk '{ print $2 }' mis.stream)
-[ "$(awk '{ print $1 }' mis.stream)" = 1 ] && [ "$m" -gt "$n" ] && [ "$m" -le $((2 * n)) ]
+[ "$(awk '{ print $1 }' mis.stream)" = 2 ] && [ "$m" -gt "$n" ] && [ "$m" -le $((2 * n)) ]
 ok $? "a read may have two: $m mismatches in $n reads"
 # Without wrong bases the contigs hold $(stored misclean.err) bases. Every
 # read that starts a contig of its own adds up to 60.
 [ "$(merged mis.err)" -ge $(($(merged misclean.err) - 60)) ] && [ "$(stored mis.err)" -le $(($(stored misclean.err) + 3600)) ]
 ok $? "the contigs go on past such a read: $(merged mis.err) reads merged, $(stored mis.err) bases stored (without wrong bases: $(merged misclean.err) and $(stored misclean.err))"
-"$F" -1 -t 1 -o mis1.fqz mis.fastq 2> /dev/null && cmp -s mis.fqz mis1.fqz
+"$F" -F -p 1 -o mis1.fqz mis.fastq 2> /dev/null && cmp -s mis.fqz mis1.fqz
 ok $? "mismatches: identical with 1 thread"
 st=0
-for opt in "-R" "-1" "-R -1" "-b 4000" "-R -1 -b 4000" "-k 12 -n 3" "-l 19"; do
+for opt in "-R" "-F" "-R -F" "-b 4000" "-R -F -b 4000" "-k 12 -n 3" "-l 19"; do
   "$F" $opt -o mis.o.fqz mis.fastq 2> mis.o.err && "$F" -d mis.o.fqz 2> /dev/null | cmp -s - mis.fastq && [ -n "$(differ mis.o.err)" ] &&
     tar tf mis.o.fqz | grep -q 'mismatch.zst$' || st=1
 done
-"$F" -R -1 -b 4000 -o mis.o.fqz mis.fastq 2> /dev/null && tar tf mis.o.fqz | grep -q '^a00000/mismatch.zst$' && ! tar tf mis.o.fqz | grep -q '^b.*mismatch'
-ok $((st + $?)) "mismatches: round trips with -R, -1, both, sorted parts (-b), other keys and levels; the stream is with the contigs"
+"$F" -R -F -b 4000 -o mis.o.fqz mis.fastq 2> /dev/null && tar tf mis.o.fqz | grep -q '^a00000/mismatch.zst$' && ! tar tf mis.o.fqz | grep -q '^b.*mismatch'
+ok $((st + $?)) "mismatches: round trips with -R, -F, both, sorted parts (-b), other keys and levels; the stream is with the contigs"
 # Adapters and wrong bases in the same reads.
 paste -d '\n' <(awk 'NR % 4 == 1' adapt.fastq) <(awk 'NR % 4 == 2' adapt.fastq | awk '{ if (NR % 3 == 0) { p = 1 + (NR * 5) % 20; c = substr("CATG", index("ACGT", substr($0, p, 1)), 1); $0 = substr($0, 1, p - 1) c substr($0, p + 1) } print }') \
   <(awk 'NR % 4 == 3' adapt.fastq) <(awk 'NR % 4 == 0' adapt.fastq) > adaptmis.fastq
 st=0
-for opt in "" "-R" "-R -1" "-b 4000"; do
+for opt in "" "-R" "-R -F" "-b 4000"; do
   "$F" $opt -o adaptmis.fqz adaptmis.fastq 2> adaptmis.err && "$F" -d adaptmis.fqz 2> /dev/null | cmp -s - adaptmis.fastq && [ -n "$(differ adaptmis.err)" ] &&
     grep -q "reads cut where an adapter starts" adaptmis.err || st=1
 done
@@ -550,9 +582,9 @@ for want in "36:11" "49:11" "50:13" "62:13" "72:15" "100:17" "125:19" "150:21" "
     "$F" -d len.fqz 2> /dev/null | cmp -s - len.fastq || st=1
 done
 ok $st "without -k the k-mer length follows the read length: 11 at 36 bases, 13 at 62, 17 at 100, 21 at 150, 31 from 248 on"
-"$F" -1 -k 0 -o mis.k0.fqz mis.fastq 2> mis.k0.err && cmp -s mis.k0.fqz mis.fqz && [ "$(chosen mis.k0.err)" = "13 for 60" ] &&
-  "$F" -1 -k 13 -o mis.k13.fqz mis.fastq 2> mis.k13.err && cmp -s mis.k13.fqz mis.fqz && [ -z "$(chosen mis.k13.err)" ] &&
-  "$F" -1 -k 21 -o mis.k21.fqz mis.fastq 2> mis.k21.err && ! cmp -s mis.k21.fqz mis.fqz && grep -q "^fqzip: k=21 n=1 " mis.k21.err &&
+"$F" -F -k 0 -o mis.k0.fqz mis.fastq 2> mis.k0.err && cmp -s mis.k0.fqz mis.fqz && [ "$(chosen mis.k0.err)" = "13 for 60" ] &&
+  "$F" -F -k 13 -o mis.k13.fqz mis.fastq 2> mis.k13.err && cmp -s mis.k13.fqz mis.fqz && [ -z "$(chosen mis.k13.err)" ] &&
+  "$F" -F -k 21 -o mis.k21.fqz mis.fastq 2> mis.k21.err && ! cmp -s mis.k21.fqz mis.fqz && grep -q "^fqzip: k=21 n=1 " mis.k21.err &&
   "$F" -d mis.k21.fqz 2> /dev/null | cmp -s - mis.fastq
 ok $? "-k 0 is the default and chooses; any other -k is used as it is given"
 # The median of the first reads decides, once, for the whole file.
@@ -613,17 +645,17 @@ awk 'NR % 4 == 2 { gsub(/N/, "A") } { print }' lets_n.fastq > lets_a.fastq
 ok $? "reads with N are merged as the same reads with A in their place: the same contigs ($(merged lets_n.err) of 400 reads merged; without N $(merged lets_none.err))"
 st=0
 for k in n stray all; do
-  for opt in "-R" "-1" "-R -1" "-i" "-b 4000" "-R -1 -b 4000" "-k 12 -n 3" "-l 19"; do
+  for opt in "-R" "-F" "-R -F" "-i" "-b 4000" "-R -F -b 4000" "-k 12 -n 3" "-l 19"; do
     "$F" $opt -o lets.o.fqz lets_$k.fastq 2> /dev/null || st=1
     case $opt in
       -i) "$F" -d lets.o.fqz 2> /dev/null | awk 'NR % 4 == 2 || NR % 4 == 0' | cmp -s - <(awk 'NR % 4 == 2 || NR % 4 == 0' lets_$k.fastq) || st=1 ;;
       *) "$F" -d lets.o.fqz 2> /dev/null | cmp -s - lets_$k.fastq || st=1 ;;
     esac
   done
-  "$F" -t 1 -o lets.1.fqz lets_$k.fastq 2> /dev/null && cmp -s lets.1.fqz lets_$k.fqz || st=1
+  "$F" -p 1 -o lets.1.fqz lets_$k.fastq 2> /dev/null && cmp -s lets.1.fqz lets_$k.fqz || st=1
 done
 "$F" -b 4000 -o lets.b.fqz lets_all.fastq 2> /dev/null && tar tf lets.b.fqz | grep -q '^b.*/letters.zst$' && ! tar tf lets.b.fqz | grep -q '^a.*/letters'
-ok $((st + $?)) "letters: round trips with -R, -1, -i, sorted parts (-b), other keys and levels; identical with 1 thread; the stream is with the blocks"
+ok $((st + $?)) "letters: round trips with -R, -F, -i, sorted parts (-b), other keys and levels; identical with 1 thread; the stream is with the blocks"
 # Where reads are not merged the letters stay in the reads.
 awk 'NR % 4 == 2 { $0 = substr($0, 1, 30) } NR % 4 == 0 { $0 = substr($0, 1, 30) } { print }' lets_all.fastq > lets_short.fastq
 sed '2,$s/$/\r/' lets_all.fastq > lets_crlf.fastq
@@ -657,7 +689,7 @@ awk 'BEGIN { x = 7; for (i = 0; i < 60; i++) { r = ""; for (j = 0; j < 80; j++) 
 head -n 4 unrel.fastq > one.fastq
 st=0
 for c in unrel one oddids; do
-  for opt in "" "-1" "-R -1" "-b 2000" "-1 -b 2000"; do
+  for opt in "" "-F" "-R -F" "-b 2000" "-F -b 2000"; do
     "$F" $opt -o alone.o.fqz $c.fastq 2> /dev/null && "$F" -d alone.o.fqz 2> /dev/null | cmp -s - $c.fastq || st=1
   done
 done
@@ -753,8 +785,8 @@ awk 'BEGIN { srand(6); for (i = 0; i < 100000; i++) { s = i < 200 ? "AAGCAGTGGTA
 ok $? "-C: 9 MB of contigs of single-cell cDNA are one piece by default and two with -C 8, also with -K; -c changes nothing for them"
 "$F" -c 24 -o x.fqz mis.fastq 2> err.txt; st=$?; [ $st = 1 ] && grep -q -- "-c must be 8, 16, 32, 64, 128 or 256" err.txt && [ ! -e x.fqz ] &&
   { "$F" -C 0 -o x.fqz mis.fastq 2> err.txt; [ $? = 1 ]; } && grep -q -- "-C must be 8, 16, 32, 64, 128 or 256" err.txt && [ ! -e x.fqz ] &&
-  { "$F" -c 8 mis.fastq > /dev/null 2> err.txt; [ $? = 1 ]; } && grep -q -- "-c only applies when writing a .fqz archive" err.txt &&
-  { "$F" -C 8 mis.fastq > /dev/null 2> err.txt; [ $? = 1 ]; } && grep -q -- "-C only applies when writing a .fqz archive" err.txt
+  { "$F" -f fastq -c 8 mis.fastq > /dev/null 2> err.txt; [ $? = 1 ]; } && grep -q -- "-c only applies when writing a .fqz archive" err.txt &&
+  { "$F" -f fastq -C 8 mis.fastq > /dev/null 2> err.txt; [ $? = 1 ]; } && grep -q -- "-C only applies when writing a .fqz archive" err.txt
 ok $? "-c and -C take the sizes of the list only, and only for an archive"
 cmfqz cm4 '{ head -c 17 contigmx.raw; printf "\000\000\000\000\000\000\004\000"; tail -c +26 contigmx.raw; } > s' cmhuge.fqz
 rejects cmhuge.fqz "contigmx.raw: contig stream: damaged data" "coded contigs that claim to be 2^50 bytes of text"
@@ -804,7 +836,7 @@ ok $? "a file whose lines end with CR LF comes back with LF, from a file, from g
   "$F" -d cdna150s.fqz 2> /dev/null | cmp -s - cdna150.fastq &&
   "$F" -s -C 8 -o piecess.fqz pieces.fastq 2> /dev/null && "$F" -d piecess.fqz 2> /dev/null | cmp -s - pieces.fastq && [ "$(pieces piecess.fqz)" = 2 ] &&
   "$F" -s -o miss.fqz mis.fastq 2> /dev/null && "$F" -d miss.fqz 2> /dev/null | cmp -s - mis.fastq &&
-  { "$F" -s mis.fastq > /dev/null 2> err.txt; [ $? = 1 ]; } && grep -q -- "-s only applies when writing a .fqz archive" err.txt
+  { "$F" -f fastq -s mis.fastq > /dev/null 2> err.txt; [ $? = 1 ]; } && grep -q -- "-s only applies when writing a .fqz archive" err.txt
 ok $? "-s: reads that are not recognized as single-cell cDNA are taken as such (-K and -C hold), and recognized ones are as without it"
 for bad in 0 32; do "$F" -K $bad -o x.fqz mis.fastq 2> err.txt; [ $? = 1 ] && grep -q -- "-K must be between 1 and 31" err.txt && [ ! -e x.fqz ] || false; done
 ok $? "-K takes 1 to 31 only"
@@ -820,6 +852,424 @@ ok $? "-v and --version show the name, the version, the copyright and the licenc
 ok $? "-V is not an option (the version is -v)"
 [ "$("$F" -h)" = "$("$F" --help)" ] && "$F" -h | grep -q -- '^  -v ' && "$F" -h | grep -q -- '--version' && "$F" -h | grep -q -- '--help'
 ok $? "-h and --help show the same options, -v and --version among them"
+
+echo "=== pairs"
+# Two files of 400 reads: 28 bases of barcode and UMI, and 60 bases cut from
+# a genome of 3000 bases, with IDs as a sequencer writes them: those of the
+# two files differ in one character.
+awk 'BEGIN { srand(7); for (i = 0; i < 3000; i++) g = g substr("ACGT", int(rand() * 4) + 1, 1)
+  for (r = 0; r < 400; r++) {
+    id = sprintf("M01:7:FC-A:1:%d:%d:%d", 1101 + int(r / 100), 1000 + int(rand() * 20000), 1000 + r * 7)
+    b = ""; for (i = 0; i < 28; i++) b = b substr("ACGT", int(rand() * 4) + 1, 1)
+    q = ""; for (i = 0; i < 28; i++) q = q substr("FF:F,", int(rand() * 5) + 1, 1)
+    printf "@%s 1:N:0:ACGTAC\n%s\n+\n%s\n", id, b, q > "pa_1.fastq"
+    s = substr(g, int(rand() * 2940) + 1, 60)
+    q = ""; for (i = 0; i < 60; i++) q = q substr("FF:F,", int(rand() * 5) + 1, 1)
+    printf "@%s 2:N:0:ACGTAC\n%s\n+\n%s\n", id, s, q > "pa_2.fastq"
+  } }'
+# pairback <archive> <file 1> <file 2> [options]: -d gives back the two files.
+pairback() { rm -f pb_1 pb_2; "$F" -d ${4:-} "$1" -1 pb_1 -2 pb_2 2> /dev/null && cmp -s pb_1 "$2" && cmp -s pb_2 "$3"; }
+# pairs <name> [options]: <name>_1.fastq and <name>_2.fastq into <name>.fqz, and back.
+pairs() { local n=$1; shift; "$F" "$@" -1 ${n}_1.fastq -2 ${n}_2.fastq -o $n.fqz 2> $n.err && pairback $n.fqz ${n}_1.fastq ${n}_2.fastq; }
+# materule <archive>: the bytes of the member that makes the IDs of the second file: the
+# version, the number of reads (400 is 144 3), the kind of rule, and for a byte that differs
+# how far it is from where the rule counts, and the byte.
+materule() { tar xOf "$1" 2/namemate.raw 2> /dev/null | od -An -v -t u1 | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'; }
+pairs pa; ok $? "a pair: two files into one archive, and back"
+"$F" -o pa1.fqz pa_1.fastq 2> /dev/null; "$F" -o pa2.fqz pa_2.fastq 2> /dev/null
+st=0
+for m in $(tar tf pa1.fqz | grep -v -x -e fqzip -e blocks.raw); do cmp -s <(tar xOf pa.fqz 1/$m) <(tar xOf pa1.fqz $m) || st=1; done
+for m in $(tar tf pa2.fqz | grep -v -x -e fqzip -e blocks.raw -e nametok.zst); do cmp -s <(tar xOf pa.fqz 2/$m) <(tar xOf pa2.fqz $m) || st=1; done
+[ "$(tar tf pa.fqz | grep -c .)" = "$(($(tar tf pa1.fqz | grep -c .) + $(tar tf pa2.fqz | grep -c .) - 2))" ] || st=1
+ok $st "a pair: every stream is the one of the file alone, but for the IDs of the second file"
+tar tf pa.fqz | grep -q -x 1/nametok.zst && ! tar tf pa.fqz | grep -q '^2/nametok' && [ "$(materule pa.fqz)" = "1 144 3 1 12 50" ] &&
+  grep -q "IDs of -2 follow from those of -1 and are not stored" pa.err && [ "$(stat -c %s pa.fqz)" -lt "$(($(stat -c %s pa1.fqz) + $(stat -c %s pa2.fqz)))" ]
+ok $? "a pair: the IDs of the second file are stored as a rule (one byte, counted from the end), and the archive is smaller than two"
+st=0
+for opt in "-b 3000" "-b 9000" "-b 50000" "-F -R -b 5000" "-p 1" "-l 19" "-k 12 -n 3" "-s" "-T tmpdir -b 3000"; do
+  pairs pa $opt || { st=1; echo "  fails with $opt"; }
+done
+ok $st "a pair: round trips in blocks (-b: both files in blocks, one of them, blocks of the second inside those of the first), with -F -R, -p 1, -l, -k -n, -s"
+"$F" -b 50000 -1 pa_1.fastq -2 pa_2.fastq -o pab.fqz 2> /dev/null && tar tf pab.fqz | grep -q -x 1/qualcm.raw && tar tf pab.fqz | grep -q -x 2/b00001/namemate.raw &&
+  tar tf pab.fqz | grep -q '^2/a00000/' && pairback pab.fqz pa_1.fastq pa_2.fastq -T\ tmpdir
+ok $? "a pair: the first file in one block and the second in two, with sorted parts of its own"
+cp pa_2.fastq pas_1.fastq; cp pa_1.fastq pas_2.fastq
+pairs pas && [ "$(materule pas.fqz)" = "1 144 3 1 12 49" ] && pairs pas -b 3000 && pairs pas -b 50000
+ok $? "a pair: the long reads first and the short ones second (also in blocks)"
+"$F" -p 1 -1 pa_1.fastq -2 pa_2.fastq -o pat1.fqz 2> /dev/null && "$F" -1 pa_1.fastq -2 pa_2.fastq -o pa.fqz 2> /dev/null && cmp -s pat1.fqz pa.fqz &&
+  "$F" -b 3000 -p 1 -1 pa_1.fastq -2 pa_2.fastq -o pat1b.fqz 2> /dev/null && "$F" -b 3000 -1 pa_1.fastq -2 pa_2.fastq -o pab3.fqz 2> /dev/null && cmp -s pat1b.fqz pab3.fqz
+ok $? "a pair: the same archive with 1 thread (also in blocks)"
+gzip -c pa_1.fastq > pa_1.fastq.gz; gzip -c pa_2.fastq > pa_2.fastq.gz
+"$F" -1 pa_1.fastq.gz -2 pa_2.fastq.gz -o pagz.fqz 2> /dev/null && cmp -s pagz.fqz pa.fqz &&
+  "$F" -d pa.fqz -1 pg_1.fastq.gz -2 pg_2.fastq 2> /dev/null && gzip -dc pg_1.fastq.gz | cmp -s - pa_1.fastq && cmp -s pg_2.fastq pa_2.fastq &&
+  "$F" -d -f gz pa.fqz -1 pg_1 -2 pg_2 2> /dev/null && gzip -dc pg_1 | cmp -s - pa_1.fastq && gzip -dc pg_2 | cmp -s - pa_2.fastq &&
+  "$F" -d -f fastq pa.fqz -1 ph_1.gz -2 ph_2.gz 2> /dev/null && cmp -s ph_1.gz pa_1.fastq && cmp -s ph_2.gz pa_2.fastq
+ok $? "a pair: gzip input gives the same archive; -d writes gzip to a name that ends in .gz, or as -f says"
+"$F" -1 pa_1.fastq -2 <(cat pa_2.fastq) -f fqz 2> /dev/null | cmp -s - pa.fqz && "$F" -d -1 pb_1 -2 pb_2 < pa.fqz 2> /dev/null && cmp -s pb_1 pa_1.fastq && cmp -s pb_2 pa_2.fastq
+ok $? "a pair: the archive to stdout, a file of the pair from a pipe, the archive from stdin"
+"$F" -i -1 pa_1.fastq -2 pa_2.fastq -o pai.fqz 2> pai.err && "$F" -d pai.fqz -1 pb_1 -2 pb_2 2> /dev/null && numbered pa_1.fastq | cmp -s - pb_1 && numbered pa_2.fastq | cmp -s - pb_2 &&
+  ! tar tf pai.fqz | grep -q -e nametok -e namemate && grep -q "IDs are not stored (-i)" pai.err &&
+  "$F" -i -b 3000 -1 pa_1.fastq -2 pa_2.fastq -o paib.fqz 2> /dev/null && "$F" -d paib.fqz -1 pb_1 -2 pb_2 2> /dev/null && numbered pa_1.fastq | cmp -s - pb_1 && numbered pa_2.fastq | cmp -s - pb_2
+ok $? "a pair with -i: both files get the numbers of the reads (also in blocks)"
+# The rules. IDs that end in /1 and /2, of several lengths: the last byte.
+sed '1~4s| 1:N:0:.*$|/1|' pa_1.fastq > pe_1.fastq; sed '1~4s| 2:N:0:.*$|/2|' pa_2.fastq > pe_2.fastq
+pairs pe && [ "$(materule pe.fqz)" = "1 144 3 1 1 50" ]; ok $? "a pair: IDs that end in /1 and /2"
+# An index of several lengths after the number of the file: counted from the last space.
+awk 'NR % 4 == 1 && NR % 8 == 5 { $0 = $0 "GG" } NR % 4 == 1 && NR % 12 == 1 { $0 = $0 "+TTTT" } { print }' pa_1.fastq > px_1.fastq
+awk 'NR % 4 == 1 && NR % 8 == 5 { $0 = $0 "GG" } NR % 4 == 1 && NR % 12 == 1 { $0 = $0 "+TTTT" } { print }' pa_2.fastq > px_2.fastq
+pairs px && [ "$(materule px.fqz)" = "1 144 3 2 0 50" ] && pairs px -b 3000; ok $? "a pair: IDs with an index of several lengths after the 1 and the 2"
+# The number of the file before the first space, with more after it: counted from that space.
+awk 'NR % 4 == 1 { $0 = "@run.7." int(NR / 4) + 1 ".1 " NR * 37 " length=" NR } { print }' pa_1.fastq > pf_1.fastq
+awk 'NR % 4 == 1 { $0 = "@run.7." int(NR / 4) + 1 ".2 " NR * 37 " length=" NR } { print }' pa_2.fastq > pf_2.fastq
+pairs pf && [ "$(materule pf.fqz)" = "1 144 3 3 1 50" ]; ok $? "a pair: IDs with the 1 and the 2 before the first space"
+sed '1~4s| 2:N:0:| 1:N:0:|' pa_2.fastq > pq_2.fastq; cp pa_1.fastq pq_1.fastq
+pairs pq && [ "$(materule pq.fqz)" = "1 144 3 0" ]; ok $? "a pair: the same IDs in both files"
+sed '1~4s| 1:N:0:| F:N:0:|' pa_1.fastq > pl_1.fastq; sed '1~4s| 2:N:0:| R:N:0:|' pa_2.fastq > pl_2.fastq
+pairs pl && [ "$(materule pl.fqz)" = "1 144 3 1 12 82" ]; ok $? "a pair: IDs that differ in a letter"
+# IDs that do not follow: stored for both files.
+awk 'NR % 4 == 1 { $0 = "@other" NR * 3 } { print }' pa_2.fastq > po_2.fastq; cp pa_1.fastq po_1.fastq
+pairs po && tar tf po.fqz | grep -q -x 2/nametok.zst && ! tar tf po.fqz | grep -q namemate && grep -q "do not follow from those of -1 and are stored too" po.err
+ok $? "a pair: IDs of the second file that are others are stored"
+# One ID of 400 is another: the rule stays, and after it (through zstd: 40 181 47 253) what differs in that ID.
+awk 'NR == 801 { sub(/ 2:N/, " 2:Y") } { print }' pa_2.fastq > pw_2.fastq; cp pa_1.fastq pw_1.fastq
+pairs pw && ! tar tf pw.fqz | grep -q '^2/.*nametok' && [[ "$(materule pw.fqz)" == "1 144 3 1 12 50 40 181 47 253 "* ]] &&
+  [ "$(tar tvf pw.fqz | awk '$6 == "2/namemate.raw" { print $3 }')" -lt 60 ] && grep -q "1 of them differs from what is made" pw.err &&
+  pairs pw -b 3000 && ! tar tf pw.fqz | grep -q '^2/.*nametok' && grep -q "1 of them differs from what is made" pw.err && pairs pw -p 1
+ok $? "a pair: one ID that does not follow: what differs in it is stored, and no IDs"
+# Odd IDs of every sort, the first and the last read among them: longer, shorter, empty, with a
+# byte more in the middle, the ID of the first file as it is, and one that is quite another.
+awk 'NR == 1 { $0 = $0 "x" } NR == 41 { sub(/..$/, "") } NR == 81 { $0 = "@" } NR == 121 { sub(/ 2:N/, "  2:N") } NR == 161 { sub(/ 2:N/, " 1:N") }
+  NR == 201 { $0 = "@quite another" } NR == 1597 { sub(/ 2:N:0:/, " 2:Y:1:") } { print }' pa_2.fastq > px_2.fastq; cp pa_1.fastq px_1.fastq
+pairs px && ! tar tf px.fqz | grep -q '^2/.*nametok' && [[ "$(materule px.fqz)" == "1 144 3 1 12 50 40 181 47 253 "* ]] && grep -q "7 of them differ from what is made" px.err &&
+  pairs px -b 3000 && ! tar tf px.fqz | grep -q '^2/.*nametok' && grep -q "7 of them differ from what is made" px.err && pairs px -b 3000 -p 1 && pairs px -b 700
+ok $? "a pair: odd IDs among those that follow, the first and the last read too (also in blocks)"
+# Every ID differs in more than the byte of the rule: the length of the read after the name, which
+# is not one length in the first file either, so that the byte is counted from the first space (kind 4).
+awk 'NR % 4 == 1 { $0 = $0 " length=" (NR % 5 == 1 ? 9 : 60) } { print }' pa_1.fastq > py_1.fastq; awk 'NR % 4 == 1 { $0 = $0 " length=" (NR % 7 == 1 ? 100 : 91) } { print }' pa_2.fastq > py_2.fastq
+pairs py && ! tar tf py.fqz | grep -q '^2/.*nametok' && [[ "$(materule py.fqz)" == "1 144 3 4 0 50 40 181 47 253 "* ]] && grep -q "400 of them differ from what is made" py.err &&
+  [ "$(tar tvf py.fqz | awk '$6 == "2/namemate.raw" { print $3 }')" -lt "$(($(tar tvf py.fqz | awk '$6 == "1/nametok.zst" { print $3 }') / 4))" ] &&
+  pairs py -b 3000 && ! tar tf py.fqz | grep -q '^2/.*nametok'
+ok $? "a pair: IDs that all differ in the same way after the name are made from those of the first file"
+# The IDs of the second half of the second file are others: stored as they are in those blocks only.
+awk 'NR % 4 == 1 && NR > 800 { $0 = "@other" NR * 3 } { print }' pa_2.fastq > pz_2.fastq; cp pa_1.fastq pz_1.fastq
+pairs pz -b 3000 && tar tf pz.fqz | grep -q '^2/b.*/nametok.zst$' && tar tf pz.fqz | grep -q '^2/b.*/namemate.raw$' && grep -q "made from those of -1 in [0-9]* of [0-9]* blocks" pz.err
+ok $? "a pair: IDs that are others in some blocks are stored there, and made from the first file in the rest"
+awk 'NR % 4 == 3 { $0 = "+" substr(prev, 2) } { prev = $0; print }' pa_2.fastq > pp_2.fastq; cp pa_1.fastq pp_1.fastq
+pairs pp && tar tf pp.fqz | grep -q -x 2/plus.zst && tar tf pp.fqz | grep -q -x 2/namemate.raw; ok $? "a pair: third lines that repeat the ID are kept"
+sed 's/$/\r/' pa_1.fastq > pc_1.fastq; sed 's/$/\r/' pa_2.fastq > pc_2.fastq
+"$F" -1 pc_1.fastq -2 pc_2.fastq -o pc.fqz 2> /dev/null && cmp -s pc.fqz pa.fqz; ok $? "a pair with lines that end in CR LF: the archive of the pair without CR"
+{ cat pa_2.fastq; printf '\n\n'; } > pn_2.fastq; { cat pa_1.fastq; printf '\n'; } > pn_1.fastq
+"$F" -1 pn_1.fastq -2 pn_2.fastq -o pn.fqz 2> /dev/null && cmp -s pn.fqz pa.fqz && "$F" -b 3000 -1 pn_1.fastq -2 pn_2.fastq -o pnb.fqz 2> /dev/null && cmp -s pnb.fqz pab3.fqz
+ok $? "a pair with blank lines at the end of the files: the same archive (also in blocks)"
+: > pz_1.fastq; : > pz_2.fastq
+pairs pz && [ ! -s pb_1 ] && [ ! -s pb_2 ]; ok $? "a pair of empty files"
+# Files that are not a pair.
+unequal() { # unequal <file 1> <file 2> <fewer|more> [options]
+  rm -f pu.fqz; "$F" ${4:-} -1 "$1" -2 "$2" -o pu.fqz 2> pu.err; [ $? = 1 ] && grep -q "holds $3 reads than" pu.err && [ ! -e pu.fqz ]
+}
+head -n 1596 pa_2.fastq > pu_2.fastq; { cat pa_2.fastq; head -n 4 pa_2.fastq; } > pv_2.fastq
+unequal pa_1.fastq pu_2.fastq fewer && unequal pa_1.fastq pv_2.fastq more && unequal pa_1.fastq pu_2.fastq fewer "-b 3000" && unequal pa_1.fastq pv_2.fastq more "-b 3000" &&
+  unequal pa_1.fastq pu_2.fastq fewer "-b 50000" && unequal pa_1.fastq pv_2.fastq more "-b 50000" &&
+  unequal pz_1.fastq pa_2.fastq more && unequal pa_1.fastq pz_2.fastq fewer && unequal pu_2.fastq pa_1.fastq more "-b 3000"
+ok $? "files with different numbers of reads are not a pair: no archive is left (also in blocks, also with an empty file)"
+st=0
+pairopt() { # pairopt <part of the message> <arguments>: fqzip fails, says why, and leaves no x*
+  local msg=$1; shift; rm -f x x.fqz x1 x2
+  "$F" "$@" > /dev/null 2> err.txt < /dev/null; [ $? = 1 ] && grep -q -- "$msg" err.txt && [ ! -e x ] && [ ! -e x.fqz ] && [ ! -e x1 ] && [ ! -e x2 ] || { st=1; echo "  fails: $*"; }
+}
+pairopt "-1 needs -2" -1 pa_1.fastq -o x.fqz
+pairopt "-2 needs -1" -2 pa_2.fastq -o x.fqz
+pairopt "-1 is given more than once" -1 pa_1.fastq -1 pa_2.fastq -2 pa_2.fastq -o x.fqz
+pairopt "-2 needs a file" -1 pa_1.fastq -o x.fqz -2
+pairopt "-1 needs a file" -1 - -2 pa_2.fastq -o x.fqz
+pairopt "name the same file" -1 pa_1.fastq -2 pa_1.fastq -o x.fqz
+pairopt "name the same file" -1 pa_1.fastq -2 ./pa_1.fastq -o x.fqz
+pairopt "another input cannot be given" -1 pa_1.fastq -2 pa_2.fastq -o x.fqz plusname.fastq
+pairopt "another input cannot be given" -1 pa_1.fastq -2 pa_2.fastq -o x.fqz -
+# Without -o the output on stdout is an archive, the one that -o gives;
+# reordered FASTQ there has to be asked for.
+"$F" -o def.fqz mis.fastq 2> /dev/null && "$F" mis.fastq 2> /dev/null | cmp -s - def.fqz && "$F" - < mis.fastq 2> /dev/null | cmp -s - def.fqz &&
+  "$F" < mis.fastq 2> /dev/null | cmp -s - def.fqz && "$F" -f fastq mis.fastq 2> /dev/null | cmp -s - mis.plain &&
+  "$F" -1 pa_1.fastq -2 pa_2.fastq -o defp.fqz 2> /dev/null && "$F" -1 pa_1.fastq -2 pa_2.fastq 2> /dev/null | cmp -s - defp.fqz &&
+  "$F" -d def.fqz 2> /dev/null | cmp -s - mis.fastq
+ok $? "without -o an archive goes to stdout (a file, -, stdin, a pair), FASTQ with -d; -f fastq gives the reordered text"
+# A zip file is not read, and is called what it is.
+printf 'PK\003\004rest' > some.zip; rm -f x.fqz
+"$F" -o x.fqz some.zip 2> err.txt; [ $? = 1 ] && grep -q "some.zip is a zip file, which fqzip does not read" err.txt && [ ! -e x.fqz ] &&
+  { "$F" - < some.zip > /dev/null 2> err.txt; [ $? = 1 ]; } && grep -q "stdin is a zip file" err.txt
+ok $? "a zip file as input is refused with its name"
+pairopt "a pair is written as a .fqz archive" -1 pa_1.fastq -2 pa_2.fastq -o x
+pairopt "a pair is written as a .fqz archive" -f fastq -1 pa_1.fastq -2 pa_2.fastq
+pairopt "a pair is written as a .fqz archive" -f gz -1 pa_1.fastq -2 pa_2.fastq -o x
+pairopt "nothere.fastq" -1 pa_1.fastq -2 nothere.fastq -o x.fqz
+pairopt "nothere.fastq" -1 nothere.fastq -2 pa_2.fastq -o x.fqz
+pairopt "the input is a .fqz archive" -1 pa_1.fastq -2 pa.fqz -o x.fqz
+pairopt "holds the two files of a pair" -d pa.fqz -o x
+pairopt "holds the two files of a pair" -d pa.fqz
+pairopt "holds one file, not a pair" -d plusname.fqz -1 x1 -2 x2
+pairopt "written to -1 and -2, not to -o" -d pa.fqz -1 x1 -2 x2 -o x
+pairopt "names that do not end in .fqz" -d pa.fqz -1 x1 -2 x.fqz
+pairopt "name the same file" -d pa.fqz -1 x1 -2 x1
+ok $st "options of a pair that do not go together are refused, and no output is left"
+cp pa_2.fastq keep_2.fastq
+"$F" -f fqz -1 pa_1.fastq -2 keep_2.fastq -o keep_2.fastq 2> err.txt; [ $? = 1 ] && grep -q "same file" err.txt && cmp -s keep_2.fastq pa_2.fastq &&
+  cp pa.fqz keep.fqz && { "$F" -d -f fastq keep.fqz -1 x1 -2 keep.fqz 2> err.txt; [ $? = 1 ]; } && grep -q "same file" err.txt && cmp -s keep.fqz pa.fqz && [ ! -e x1 ]
+ok $? "a pair: an output that is one of the inputs is refused, and the input is kept"
+# Archives of a pair that are damaged.
+punpack() { mkdir "$1" && (cd "$1" && tar xf ../pa.fqz); }
+prepack() { (cd "$1" && tar cf "../$2" fqzip 1 2 blocks.raw && listed "../$2"); }
+# prejects <archive> <part of the message> <description>: -d must fail, say why, and leave no output file.
+prejects() {
+  rm -f x1 x2
+  "$F" -d "$1" -1 x1 -2 x2 2> err.txt
+  [ $? = 1 ] && grep -q -- "$2" err.txt && [ ! -e x1 ] && [ ! -e x2 ]
+  ok $? "$3"
+}
+punpack pd1 && prepack pd1 pd1.fqz && pairback pd1.fqz pa_1.fastq pa_2.fastq; ok $? "an archive of a pair that is packed again"
+punpack pd2 && rm pd2/2/namemate.raw && prepack pd2 pd2.fqz; prejects pd2.fqz "nametok stream is missing" "a pair: the second file without its rule for the IDs"
+punpack pd3 && (cd pd3 && tar cf ../pd3.fqz fqzip 2 1 blocks.raw); prejects pd3.fqz "the first file of a pair comes before the second" "a pair: the second file before the first"
+punpack pd4 && rm -r pd4/2 && (cd pd4 && tar cf ../pd4.fqz fqzip 1 blocks.raw && listed ../pd4.fqz); prejects pd4.fqz "stream is missing" "a pair without its second file"
+punpack pd5 && cp pd5/1/qualcm.raw pd5/qualcm.raw && (cd pd5 && tar cf ../pd5.fqz fqzip 1 qualcm.raw 2 blocks.raw && listed ../pd5.fqz)
+prejects pd5.fqz "holds a pair and a single file" "a pair with a member of a single file"
+punpack pd6 && cp pd6/1/nametok.zst pd6/2/ && prepack pd6 pd6.fqz; prejects pd6.fqz "IDs are stored more than once" "a pair: the second file with its IDs and with the rule"
+punpack pd7 && printf '\002\220\003\000' > pd7/2/namemate.raw && prepack pd7 pd7.fqz; prejects pd7.fqz "namemate.raw: unknown format version" "a pair: a rule of an unknown version"
+punpack pd8 && printf '\001\220\003\001\000\062' > pd8/2/namemate.raw && prepack pd8 pd8.fqz; prejects pd8.fqz "namemate.raw: the rule is damaged" "a pair: a rule that names no place"
+punpack pd9 && printf '\001\220\003\001\310\001\062' > pd9/2/namemate.raw && prepack pd9 pd9.fqz; prejects pd9.fqz "does not have the place that the rule names" "a pair: a rule that names a place outside the IDs"
+punpack pd10 && printf '\001\220\003\007\001\062' > pd10/2/namemate.raw && prepack pd10 pd10.fqz; prejects pd10.fqz "namemate.raw: the rule is damaged" "a pair: a rule of an unknown kind"
+"$F" -1 px_1.fastq -2 px_2.fastq -o pxs.fqz 2> /dev/null
+mkdir pd17 && (cd pd17 && tar xf ../pxs.fqz) && head -c -3 pd17/2/namemate.raw > pd17/cut && mv pd17/cut pd17/2/namemate.raw && prepack pd17 pd17.fqz
+prejects pd17.fqz "namemate.raw: the differences of the IDs are damaged" "a pair: differences of the IDs cut short"
+mkdir pd18 && (cd pd18 && tar xf ../pxs.fqz) && printf '\001\220\003\001\014\062xxxxxxxxxxxx' > pd18/2/namemate.raw && prepack pd18 pd18.fqz
+prejects pd18.fqz "namemate.raw: the differences of the IDs are damaged" "a pair: differences of the IDs that are not what they should be"
+punpack pd15 && printf '\001\221\003\001\014\062' > pd15/2/namemate.raw && prepack pd15 pd15.fqz; prejects pd15.fqz "the first file does not have the IDs of these reads" "a pair: a rule for more reads than the first file has"
+punpack pd16 && printf '\001\217\003\001\014\062' > pd16/2/namemate.raw && prepack pd16 pd16.fqz; prejects pd16.fqz "streams hold different numbers of reads" "a pair: a rule for fewer reads than the block has"
+# The second file of another pair, of 100 reads: the end member counts 2 blocks and 500 reads.
+head -n 400 pa_1.fastq > ps_1.fastq; head -n 400 pa_2.fastq > ps_2.fastq; "$F" -1 ps_1.fastq -2 ps_2.fastq -o ps.fqz 2> /dev/null
+punpack pd11 && rm -r pd11/2 && (cd pd11 && tar xf ../ps.fqz 2 && printf '\003\002\364\003' > blocks.raw) && prepack pd11 pd11.fqz
+prejects pd11.fqz "two files of the pair hold different numbers of reads" "a pair: files with different numbers of reads"
+tar xf plusname.fqz fqzip && mkdir pd12 && (cd pd12 && tar xf ../plusname.fqz && rm nametok.zst && printf '\001\002\000' > namemate.raw && tar cf ../pd12.fqz ./* && listed ../pd12.fqz)
+rejects pd12.fqz "those of the first file of a pair, which does not have them" "a single file whose IDs are said to be those of another file"
+punpack pd13 && (cd pd13 && tar cf ../pd13.fqz fqzip 1 2); prejects pd13.fqz "cut short" "a pair without the end member"
+head -c "$(($(stat -c %s pa.fqz) / 2))" pa.fqz > pd14.fqz; prejects pd14.fqz "not a valid .fqz" "a pair cut in the middle"
+
+echo "=== pairs whose reads overlap"
+# 600 pairs of reads of 100 bases, from fragments of 110 to 259 bases of a genome of 6000
+# bases: the two reads overlap if the fragment is shorter than 189 bases. One fragment in ten
+# is shorter than a read (60 to 99 bases), and both reads run on into an adapter. In one pair
+# in seven a base of read 2 differs near its end, where the overlap is, in half of those a
+# second one; some reads have an N.
+awk 'function rc(s,   i, o, c) { o = ""; for (i = length(s); i > 0; i--) { c = substr(s, i, 1); o = o (c == "A" ? "T" : c == "C" ? "G" : c == "G" ? "C" : c == "T" ? "A" : c) } return o }
+  function qual(n,   q, i) { q = ""; for (i = 0; i < n; i++) q = q substr("FF:F,", int(rand() * 5) + 1, 1); return q }
+  function other(s, p, x, y) { return substr(s, 1, p - 1) (substr(s, p, 1) == x ? y : x) substr(s, p + 1) }
+  BEGIN { srand(21); for (i = 0; i < 6000; i++) g = g substr("ACGT", int(rand() * 4) + 1, 1)
+    a1 = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCACATCACGATCTCGTATGCCGTCTTCTGCTTG"; a2 = "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGTAGATCTCGGTGGTCGCCGTATCATTAAAAAA"
+    for (r = 0; r < 600; r++) {
+      len = (r % 10 == 3) ? 60 + int(rand() * 40) : 110 + int(rand() * 150)
+      f = substr(g, int(rand() * (6000 - len)) + 1, len)
+      one = substr(f a1, 1, 100); two = substr(rc(f) a2, 1, 100)
+      if (r % 7 == 2) two = other(two, 80 + int(rand() * 15), "A", "C")
+      if (r % 14 == 2) two = other(two, 70 + int(rand() * 5), "G", "T")
+      if (r % 50 == 9) one = substr(one, 1, 49) "N" substr(one, 51)
+      id = sprintf("M01:7:FC-A:1:%d:%d:%d", 1101 + int(r / 100), 1000 + int(rand() * 20000), 1000 + r * 7)
+      printf "@%s 1:N:0:ACGTAC\n%s\n+\n%s\n", id, one, qual(100) > "pj_1.fastq"
+      printf "@%s 2:N:0:ACGTAC\n%s\n+\n%s\n", id, two, qual(100) > "pj_2.fastq"
+    } }'
+# joined <log>: the pairs that are stored as one sequence.
+joined() { sed -n 's/^fqzip: \([0-9]*\) of [0-9]* pairs are stored as one sequence.*/\1/p' "$1"; }
+pairs pj; ok $? "a pair whose reads overlap: two files into one archive, and back"
+[ -z "$(tar tf pj.fqz | grep -v -x -e fqzip -e blocks.raw | grep -v '^12/')" ] && st=0 || st=1
+for m in pairs.raw contigmx.raw seqpos.zst order.zst 1/nametok.zst 1/qualcm.raw 1/letters.zst 2/namemate.raw 2/qualcm.raw; do tar tf pj.fqz | grep -q -x "12/$m" || { st=1; echo "  no 12/$m"; }; done
+tar tf pj.fqz | grep -q -e '^12/2/nametok' -e '^12/[12]/contigmx' -e '^12/[12]/seq' && st=1
+ok $st "a pair whose reads overlap: the sequences of both files are one set of streams, the qualities and IDs of each file its own"
+[ "$(joined pj.err)" -gt 300 ] && [ "$(joined pj.err)" -lt 500 ] && grep -q "IDs of -2 follow from those of -1 and are not stored" pj.err && grep -q "adapter found" pj.err
+ok $? "a pair whose reads overlap: more than half of the pairs are stored as one sequence, cut at the adapter where there is one"
+"$F" -P -1 pj_1.fastq -2 pj_2.fastq -o pjP.fqz 2> pjP.err && pairback pjP.fqz pj_1.fastq pj_2.fastq && [ -z "$(joined pjP.err)" ] &&
+  tar tf pjP.fqz | grep -q -x 1/contigmx.raw && tar tf pjP.fqz | grep -q -x 2/contigmx.raw && ! tar tf pjP.fqz | grep -q '^12/' &&
+  [ "$(stat -c %s pj.fqz)" -lt "$(stat -c %s pjP.fqz)" ]
+ok $? "-P stores the two files apart, and the archive is larger"
+"$F" -s -1 pj_1.fastq -2 pj_2.fastq -o pjs.fqz 2> pjs.err && pairback pjs.fqz pj_1.fastq pj_2.fastq && [ -z "$(joined pjs.err)" ] && ! tar tf pjs.fqz | grep -q '^12/'
+ok $? "-s (single-cell cDNA): the two files are stored apart"
+st=0
+for opt in "-b 3000" "-b 20000" "-b 100000" "-F -R -b 5000" "-F" "-R" "-p 1" "-l 19" "-k 12 -n 3" "-T tmpdir -b 3000"; do
+  pairs pj $opt || { st=1; echo "  fails with $opt"; }
+  [ -n "$(joined pj.err)" ] || { st=1; echo "  not stored together with $opt"; }
+done
+ok $st "a pair whose reads overlap: round trips in blocks (-b), with -F, -R, -p 1, -l, -k -n, -T"
+"$F" -b 20000 -1 pj_1.fastq -2 pj_2.fastq -o pjb.fqz 2> pjb.err && pairback pjb.fqz pj_1.fastq pj_2.fastq &&
+  tar tf pjb.fqz | grep -q -x 12/a00000/contigmx.raw && tar tf pjb.fqz | grep -q -x 12/b00000/sorted.raw && tar tf pjb.fqz | grep -q -x 12/b00000/pairs.raw &&
+  tar tf pjb.fqz | grep -q -x 12/b00001/1/qualcm.raw && tar tf pjb.fqz | grep -q -x 12/b00001/2/namemate.raw && ! tar tf pjb.fqz | grep -q 'b0000./contigmx' &&
+  [ "$(joined pjb.err)" = "$(joined pj.err)" ] && [ "$(tar tf pjb.fqz | grep -c 'pairs.raw$')" -gt 5 ]
+ok $? "a pair whose reads overlap, in blocks: the sequences of both files are sorted over the whole input, and a block holds the rest of both files"
+"$F" -i -1 pj_1.fastq -2 pj_2.fastq -o pji.fqz 2> /dev/null && "$F" -d pji.fqz -1 pji_1 -2 pji_2 2> /dev/null &&
+  "$F" -P -i -1 pj_1.fastq -2 pj_2.fastq -o pjPi.fqz 2> /dev/null && "$F" -d pjPi.fqz -1 pjPi_1 -2 pjPi_2 2> /dev/null &&
+  cmp -s pji_1 pjPi_1 && cmp -s pji_2 pjPi_2 && [ "$(sed -n 5p pji_2)" = "@1" ] && [ "$(sed -n 2p pji_2)" = "$(sed -n 2p pj_2.fastq)" ] &&
+  "$F" -i -b 20000 -1 pj_1.fastq -2 pj_2.fastq -o pjib.fqz 2> /dev/null && "$F" -d pjib.fqz -1 pjib_1 -2 pjib_2 2> /dev/null && cmp -s pjib_1 pji_1 && cmp -s pjib_2 pji_2
+ok $? "a pair whose reads overlap, with -i: the same files as with -P -i (also in blocks)"
+"$F" -d pj.fqz -1 pjz_1.gz -2 pjz_2.gz 2> /dev/null && cmp -s <(zcat pjz_1.gz) pj_1.fastq && cmp -s <(zcat pjz_2.gz) pj_2.fastq
+ok $? "a pair whose reads overlap: -d writes gzip for names that end in .gz"
+gzip -c pj_1.fastq > pjg_1.fastq.gz; gzip -c pj_2.fastq > pjg_2.fastq.gz
+"$F" -1 pjg_1.fastq.gz -2 pjg_2.fastq.gz -o pjg.fqz 2> /dev/null && cmp -s pjg.fqz pj1.fqz 2> /dev/null; "$F" -1 pj_1.fastq -2 pj_2.fastq -o pj1.fqz 2> /dev/null
+"$F" -1 pjg_1.fastq.gz -2 pjg_2.fastq.gz -o pjg.fqz 2> /dev/null && cmp -s pjg.fqz pj1.fqz
+ok $? "a pair whose reads overlap, from gzip files: the same archive"
+# IDs of the second file that do not all follow from the first; and none of them.
+awk 'NR == 41 { print "@odd one out"; next } { print }' pj_2.fastq > pjo_2.fastq; cp pj_1.fastq pjo_1.fastq
+pairs pjo && grep -q "1 of them differs from what is made" pjo.err && ! tar tf pjo.fqz | grep -q '^12/2/nametok'
+ok $? "a pair whose reads overlap: one ID of the second file that does not follow from the first is stored as what differs"
+awk 'NR % 4 == 1 { print "@other" NR * 7919 % 1000; next } { print }' pj_2.fastq > pjq_2.fastq; cp pj_1.fastq pjq_1.fastq
+pairs pjq && grep -q "do not follow from those of -1 and are stored too" pjq.err && tar tf pjq.fqz | grep -q -x 12/2/nametok.zst && ! tar tf pjq.fqz | grep -q namemate
+ok $? "a pair whose reads overlap: IDs of the second file that have nothing of the first are stored too"
+# Reads of several lengths, an empty read, third lines with text, small letters.
+awk 'NR % 20 == 2 || NR % 20 == 4 { print substr($0, 1, 70); next } { print }' pj_2.fastq > pjl_2.fastq
+awk 'NR == 30 || NR == 32 { print ""; next } NR % 40 == 3 { print "+third"; next } NR == 102 { print tolower($0); next } { print }' pj_1.fastq > pjl_1.fastq
+pairs pjl && [ "$(joined pjl.err)" -gt 250 ] && pairs pjl -b 20000; ok $? "a pair whose reads overlap: reads of several lengths, an empty read, third lines, small letters (also in blocks)"
+sed 's/$/\r/' pj_1.fastq > pjc_1.fastq; sed 's/$/\r/' pj_2.fastq > pjc_2.fastq
+"$F" -1 pjc_1.fastq -2 pjc_2.fastq -o pjc.fqz 2> /dev/null && cmp -s pjc.fqz pj1.fqz; ok $? "a pair whose reads overlap, with lines that end in CR LF: the same archive"
+# Pairs whose reads do not overlap are stored together too; pairs with a short read apart.
+awk 'BEGIN { srand(5); for (i = 0; i < 9000; i++) g = g substr("ACGT", int(rand() * 4) + 1, 1)
+  for (r = 0; r < 400; r++) { q = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+    printf "@k%d/1\n%s\n+\n%s\n", r, substr(g, int(rand() * 8900) + 1, 60), q > "pk_1.fastq"
+    printf "@k%d/2\n%s\n+\n%s\n", r, substr(g, int(rand() * 8900) + 1, 60), q > "pk_2.fastq" } }'
+pairs pk && [ "$(joined pk.err)" -lt 20 ] && tar tf pk.fqz | grep -q -x 12/contigmx.raw && ! tar tf pk.fqz | grep -q '^[12]/' &&
+  pairs pk -b 20000 && tar tf pk.fqz | grep -q '^12/a00000/contigmx.raw' && ! tar tf pk.fqz | grep -q '^[12]/' &&
+  pairs pk -P && [ -z "$(joined pk.err)" ] && tar tf pk.fqz | grep -q -x 1/contigmx.raw && ! tar tf pk.fqz | grep -q '^12/'
+ok $? "a pair whose reads do not overlap is stored together (also in blocks), and apart with -P"
+# A pair stored together is compressed and decoded at once when it is small
+# for the memory that is free, and one file after the other when not. Both
+# ways give the same archive and the same files; FQZIP_AT_ONCE says which.
+# pjm: sequence lines that end in a carriage return in the second file only,
+# and letters that are not bases in the first, so that the pairs are not joined.
+awk 'NR % 20 == 2 { $0 = substr($0, 1, 10) "NNnR" substr($0, 15) } { print }' pj_1.fastq > pjm_1.fastq
+awk 'NR % 12 == 2 { $0 = $0 "\r" } { print }' pj_2.fastq > pjm_2.fastq
+st=0
+for n in pj pk pjl pjm; do
+  for opt in "" "-b 20000"; do
+    FQZIP_AT_ONCE=1 "$F" $opt -1 ${n}_1.fastq -2 ${n}_2.fastq -o ao1.fqz 2> /dev/null && FQZIP_AT_ONCE=0 "$F" $opt -1 ${n}_1.fastq -2 ${n}_2.fastq -o ao0.fqz 2> /dev/null &&
+      cmp -s ao0.fqz ao1.fqz || { st=1; echo "  the archives differ: $n $opt"; }
+    for way in 0 1; do
+      FQZIP_AT_ONCE=$way "$F" -d ao0.fqz -1 pb_1 -2 pb_2 2> /dev/null && cmp -s pb_1 ${n}_1.fastq && cmp -s pb_2 ${n}_2.fastq || { st=1; echo "  -d fails: $n $opt, at once $way"; }
+    done
+  done
+done
+ok $st "a pair stored together: at once and one file after the other give the same archive and the same files (also in blocks, without joining)"
+
+# -t tests an archive: all of it is decoded and nothing is written. A good
+# archive (one file, in blocks, a pair stored together, in blocks, apart; from
+# a file or a pipe) gives the exit status 0 and says so; one with a byte
+# changed or cut short does not; and it takes no output.
+st=0
+"$F" -o tt1.fqz oddids.fastq 2> /dev/null && "$F" -b 100 -o tt2.fqz oddids.fastq 2> /dev/null &&
+  "$F" -1 pj_1.fastq -2 pj_2.fastq -o tt3.fqz 2> /dev/null && "$F" -b 20000 -1 pj_1.fastq -2 pj_2.fastq -o tt4.fqz 2> /dev/null &&
+  "$F" -P -1 pj_1.fastq -2 pj_2.fastq -o tt5.fqz 2> /dev/null || st=1
+mkdir ttdir && cd ttdir || st=1
+for n in 1 2 3 4 5; do
+  "$F" -t ../tt$n.fqz > tt.out 2> tt.err && [ ! -s tt.out ] && grep -q "tt$n.fqz: no error found" tt.err || { st=1; echo "  -t fails on a good archive: tt$n"; }
+  "$F" -t < ../tt$n.fqz > tt.out 2> tt.err && [ ! -s tt.out ] && grep -q 'stdin: no error found' tt.err || { st=1; echo "  -t fails from a pipe: tt$n"; }
+  size=$(wc -c < ../tt$n.fqz)
+  head -c $((size * 2 / 3)) ../tt$n.fqz > cut.fqz
+  "$F" -t cut.fqz > tt.out 2> tt.err; [ $? != 0 ] && [ ! -s tt.out ] && ! grep -q 'no error found' tt.err || { st=1; echo "  -t takes a cut archive: tt$n"; }
+done
+# One byte changed in the coded qualities of the single file.
+cp ../tt1.fqz bad.fqz && at=$(grep -a -b -o 'qualcm.raw' bad.fqz | head -1 | cut -d: -f1) &&
+  printf '\125' | dd of=bad.fqz bs=1 seek=$((at + 512 + 40)) conv=notrunc 2> /dev/null && ! cmp -s bad.fqz ../tt1.fqz || st=1
+"$F" -t bad.fqz > tt.out 2> tt.err; [ $? != 0 ] && [ ! -s tt.out ] && ! grep -q 'no error found' tt.err || { st=1; echo "  -t takes a changed archive"; }
+[ "$(ls | tr '\n' ' ')" = "bad.fqz cut.fqz tt.err tt.out " ] || { st=1; echo "  -t wrote a file"; }
+cd .. || exit 1
+for opt in "-o tt.fastq" "-1 tt_1 -2 tt_2" "-f gz"; do
+  "$F" -t $opt tt3.fqz > /dev/null 2> tt.err; [ $? = 1 ] && grep -q -- "-t writes nothing: -o, -1, -2 and -f do not apply" tt.err && [ ! -e tt.fastq ] && [ ! -e tt_1 ] || { st=1; echo "  not refused: -t $opt"; }
+done
+ok $st "-t: a good archive gives 0 and 'no error found' (one file, blocks, a pair together, in blocks, apart; a file or a pipe), a changed or cut one does not, nothing is written"
+# One byte changed, wherever it is: the first and the last byte of every
+# member. The decoder of a coded stream does not read its last bytes, and
+# the rule for the IDs of the second file has no check of its own: the end
+# member holds a CRC-32 of every member for these.
+st=0
+for n in 1 2 3 4 5; do
+  for at in $(tar -tRvf tt$n.fqz | awk '$1 == "block" && $3 ~ /^-/ && $5 > 0 { b = $2 + 0; print (b + 1) * 512; print (b + 1) * 512 + $5 - 1 }'); do
+    cp tt$n.fqz ttbad.fqz && b=$(od -An -v -t u1 -j $at -N 1 ttbad.fqz) && printf "\\$(printf '%03o' $((b ^ 85)))" | dd of=ttbad.fqz bs=1 seek=$at conv=notrunc 2> /dev/null && ! cmp -s ttbad.fqz tt$n.fqz || st=1
+    "$F" -t ttbad.fqz > /dev/null 2> tt.err; [ $? = 1 ] && grep -q 'not a valid .fqz' tt.err || { st=1; echo "  -t takes tt$n with the byte at $at changed"; }
+  done
+done
+ok $st "-t: one byte changed, the first or the last of any member of the five archives, is found"
+# The rule for the IDs of the second file, its last byte: -d refuses it too,
+# and says which member.
+at=$(tar -tRvf tt5.fqz | awk '$NF == "2/namemate.raw" { b = $2 + 0; print (b + 1) * 512 + $5 - 1 }')
+cp tt5.fqz ttbad.fqz && b=$(od -An -v -t u1 -j $at -N 1 ttbad.fqz) && printf "\\$(printf '%03o' $((b ^ 1)))" | dd of=ttbad.fqz bs=1 seek=$at conv=notrunc 2> /dev/null
+prejects ttbad.fqz "2/namemate.raw is damaged: its checksum does not match" "a pair: one byte changed in the rule for the IDs of the second file"
+# The two files of a pair as gzip files, asked for in a terminal: nothing
+# of them goes to the terminal (this was refused).
+if command -v script > /dev/null; then
+  rm -f tg_1.gz tg_2.gz
+  script -q -e -c "'$F' -d -f gz -1 tg_1.gz -2 tg_2.gz tt3.fqz" /dev/null > /dev/null 2>&1 &&
+    zcat tg_1.gz | cmp -s - pj_1.fastq && zcat tg_2.gz | cmp -s - pj_2.fastq
+  ok $? "-d -f gz -1 -2 in a terminal writes the two gzip files"
+  script -q -e -c "'$F' -f gz pj_1.fastq" /dev/null 2> /dev/null | grep -q "compressed output is not written to a terminal"
+  ok $? "-f gz without -o in a terminal is still refused"
+fi
+
+# Two pairs that compressed into archives that -d refused. bugid: the rule
+# for the IDs of the second file is not among those made from the first
+# read, but holds for every read (an empty list of differences was stored).
+# bugnl: the reads of the first file fit the block, blank lines after them do
+# not, and the second file is one block (it was written before the first).
+st=0
+printf '@a 1\nACGT\n+\nIIII\n@b 1 x\nTGCA\n+\nIIII\n' > bugid_1.fastq; printf '@a 2\nACGT\n+\nIIII\n@b 2 x\nTGCA\n+\nIIII\n' > bugid_2.fastq
+printf '@r0/2\nACGT\n+\nIIII\n@r1/1\nTGCA\n+\nIIII\n' > bugid2_1.fastq; printf '@r0/2\nACGT\n+\nIIII\n@r1/2\nTGCA\n+\nIIII\n' > bugid2_2.fastq
+printf '@r0\nACGTACGT\n+\nIIIIIIII\n@r1\nTGCATGCA\n+\nIIIIIIII\n' > bugnl_2.fastq; { cat bugnl_2.fastq; printf '\n\n\n\n'; } > bugnl_1.fastq
+for n in bugid bugid2; do
+  for opt in "" "-P"; do
+    "$F" $opt -1 ${n}_1.fastq -2 ${n}_2.fastq -o $n.fqz 2> /dev/null && "$F" -t $n.fqz 2> /dev/null && "$F" -d $n.fqz -1 bug_o1 -2 bug_o2 2> /dev/null &&
+      cmp -s bug_o1 ${n}_1.fastq && cmp -s bug_o2 ${n}_2.fastq || { st=1; echo "  fails: $n $opt"; }
+  done
+done
+for opt in "-b 50" "-P -b 50" "-b 51" "-b 52" "-b 1M"; do
+  "$F" $opt -1 bugnl_1.fastq -2 bugnl_2.fastq -o bugnl.fqz 2> /dev/null && "$F" -t bugnl.fqz 2> /dev/null && "$F" -d bugnl.fqz -1 bug_o1 -2 bug_o2 2> /dev/null &&
+    cmp -s bug_o1 bugnl_2.fastq && cmp -s bug_o2 bugnl_2.fastq || { st=1; echo "  fails: bugnl $opt"; }
+done
+# The same with reads of 40 bases, whose sequences are stored together.
+s40=ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT; t40=TGCATGCATTGCATGCATGCAATGCATGCATGCATGGCAT; q40=IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII
+printf '@r0\n%s\n+\n%s\n@r1\n%s\n+\n%s\n' $s40 $q40 $t40 $q40 > bugnl40_2.fastq; { cat bugnl40_2.fastq; printf '\n\n\n\n'; } > bugnl40_1.fastq
+for opt in "-b 176" "-P -b 176" "-b 177" "-b 178" "-b 90" "-b 1M"; do
+  "$F" $opt -1 bugnl40_1.fastq -2 bugnl40_2.fastq -o bugnl.fqz 2> /dev/null && "$F" -t bugnl.fqz 2> /dev/null && "$F" -d bugnl.fqz -1 bug_o1 -2 bug_o2 2> /dev/null &&
+    cmp -s bug_o1 bugnl40_2.fastq && cmp -s bug_o2 bugnl40_2.fastq || { st=1; echo "  fails: bugnl40 $opt"; }
+done
+ok $st "two pairs that -d refused: IDs whose rule is not made from the first read, and blank lines after the last read that reach past the block"
+awk 'NR % 4 == 2 || NR % 4 == 0 { print substr($0, 1, 30); next } { print }' pj_1.fastq > pjh_1.fastq; cp pj_2.fastq pjh_2.fastq
+pairs pjh && [ -z "$(joined pjh.err)" ] && tar tf pjh.fqz | grep -q '^1/'; ok $? "a pair with reads shorter than 35 bases in one file is stored apart"
+head -n 2396 pj_2.fastq > pju_2.fastq; { cat pj_2.fastq; head -n 4 pj_2.fastq; } > pjv_2.fastq
+unequal pj_1.fastq pju_2.fastq fewer && unequal pj_1.fastq pjv_2.fastq more && unequal pj_1.fastq pju_2.fastq fewer "-b 20000" && unequal pj_1.fastq pjv_2.fastq more "-b 20000" &&
+  unequal pj_1.fastq pju_2.fastq fewer "-b 3000" && unequal pj_1.fastq pjv_2.fastq more "-b 3000"
+ok $? "files whose reads overlap but with different numbers of reads are not a pair: no archive is left (also in blocks)"
+# Archives of such a pair that are damaged.
+junpack() { mkdir "$1" && (cd "$1" && tar xf ../pj1.fqz); }
+jrepack() { (cd "$1" && tar cf "../$2" fqzip 12 blocks.raw && listed "../$2"); }
+junpack pe1 && jrepack pe1 pe1.fqz && pairback pe1.fqz pj_1.fastq pj_2.fastq; ok $? "an archive of a pair whose reads overlap that is packed again"
+junpack pe2 && rm pe2/12/pairs.raw && jrepack pe2 pe2.fqz; prejects pe2.fqz "the pairs stream is missing" "a pair stored together without the stream that says which pairs are one sequence"
+junpack pe3 && printf '\011\000\000' > pe3/12/pairs.raw && jrepack pe3 pe3.fqz; prejects pe3.fqz "pairs.raw: the joined pairs: unknown format version" "a pair stored together: a stream of the pairs of an unknown version"
+junpack pe4 && head -c -5 pe4/12/pairs.raw > pe4/cut && mv pe4/cut pe4/12/pairs.raw && jrepack pe4 pe4.fqz; prejects pe4.fqz "pairs.raw: the joined pairs: the member is damaged" "a pair stored together: the stream of the pairs cut short"
+"$F" -1 pjl_1.fastq -2 pjl_2.fastq -o pjl1.fqz 2> /dev/null
+junpack pe5 && tar xOf pjl1.fqz 12/pairs.raw > pe5/12/pairs.raw && jrepack pe5 pe5.fqz; prejects pe5.fqz "the joined pairs: they do not match the sequences" "a pair stored together: the stream of the pairs of another archive"
+junpack pe6 && rm pe6/12/2/qualcm.raw && jrepack pe6 pe6.fqz; prejects pe6.fqz "stream is missing" "a pair stored together without the qualities of the second file"
+junpack pe7 && rm pe7/12/2/namemate.raw && jrepack pe7 pe7.fqz; prejects pe7.fqz "nametok stream is missing" "a pair stored together: the second file without its rule for the IDs"
+junpack pe8 && rm pe8/12/contigmx.raw && jrepack pe8 pe8.fqz; prejects pe8.fqz "but there are no contigs" "a pair stored together without its contigs"
+junpack pe9 && mkdir pe9/1 && cp pe9/12/1/qualcm.raw pe9/1/ && (cd pe9 && tar cf ../pe9.fqz fqzip 12 1 blocks.raw && listed ../pe9.fqz)
+prejects pe9.fqz "holds a pair stored in two ways" "a pair stored together with a member of a file stored apart"
+junpack pe10 && cp pe10/12/1/qualcm.raw pe10/12/qualcm.raw && jrepack pe10 pe10.fqz; prejects pe10.fqz "come with members that belong to one of its files" "a pair stored together: qualities among the sequences"
+# The order of the sequences of such a pair comes in two members: for a
+# sequence whose mate was written shortly before it, how far back the mate
+# is (ordermate.zst), and for the others their number (order.zst).
+tar tf pj1.fqz | grep -q -x 12/ordermate.zst && tar tf pj1.fqz | grep -q -x 12/order.zst && ! tar tf pjP.fqz | grep -q ordermate
+ok $? "a pair stored together: the order of its sequences says where the mates are; a pair stored apart has no such member"
+junpack pe11 && zraw '\144' pe11/12/ordermate.zst && jrepack pe11 pe11.fqz; prejects pe11.fqz "the order of the sequences of a pair is damaged" "a pair stored together: a mate that would lie before the first sequence"
+junpack pe12 && head -c -3 <(zstd -q -d -c pe12/12/ordermate.zst) | zstd -q -c > pe12/cut && mv pe12/cut pe12/12/ordermate.zst && jrepack pe12 pe12.fqz
+prejects pe12.fqz "the order of the sequences of a pair is damaged" "a pair stored together: the places of the mates cut short"
+junpack pe13 && rm pe13/12/order.zst && jrepack pe13 pe13.fqz; prejects pe13.fqz "order stream is missing" "a pair stored together: the places of the mates without the numbers of the other sequences"
+junpack pe14 && cp pe14/12/ordermate.zst pe14/12/1/ && jrepack pe14 pe14.fqz; prejects pe14.fqz "the order by mates belongs to the sequences of a pair, not to a file" "a pair stored together: the places of the mates among the members of one file"
+mkdir pe15 && (cd pe15 && tar xf ../mis.fqz && tar xOf ../pj1.fqz 12/ordermate.zst > ordermate.zst && tar cf ../pe15.fqz fqzip nametok.zst contigmx.raw seqpos.zst mismatch.zst qualcm.raw order.zst ordermate.zst blocks.raw && listed ../pe15.fqz)
+rejects pe15.fqz "the order by mates belongs to the sequences of a pair, not to a file" "the places of the mates in an archive of one file"
+st=0
+pairopt "holds the two files of a pair" -d pj1.fqz -o x
+pairopt "holds the two files of a pair" -d pj1.fqz
+ok $st "an archive of a pair whose reads overlap is not unpacked into one file"
 
 echo "=== bad input is rejected"
 rejects crlf.fastq "not a valid .fqz" "a FASTQ given to -d"
@@ -849,8 +1299,8 @@ rejects twoids.fqz "IDs are stored more than once" "IDs stored and numbered at o
 mkdir blk && (cd blk && tar xf ../blocks.fqz &&
   tar cf ../noend.fqz a0* b0* && tar cf ../lost.fqz a0* b00000 b00002 blocks.raw && tar cf ../swapped.fqz a0* b00001 b00000 b00002 blocks.raw &&
   tar cf ../short.fqz fqzip a0* b00000 b00001 blocks.raw && listed ../short.fqz && tar cf ../after.fqz a0* b0* blocks.raw b00000/qualcm.raw &&
-  cp blocks.raw ../blocks.raw.good && printf '\003\003\006' > blocks.raw && tar cf ../endv3.fqz a0* b0* blocks.raw &&
-  printf '\002\003' > blocks.raw && tar cf ../endcut.fqz a0* b0* blocks.raw && cp ../blocks.raw.good blocks.raw &&
+  cp blocks.raw ../blocks.raw.good && printf '\004\003\006' > blocks.raw && tar cf ../endv3.fqz a0* b0* blocks.raw &&
+  printf '\003\003' > blocks.raw && tar cf ../endcut.fqz a0* b0* blocks.raw && cp ../blocks.raw.good blocks.raw &&
   mkdir c00000 && cp b00000/* c00000/ && tar cf ../odddir.fqz c00000 &&
   rm b00001/qualcm.raw && tar cf ../blknoqual.fqz a0* b0* blocks.raw && listed ../blknoqual.fqz)
 mkdir blk2 && (cd blk2 && tar xf ../blocks.fqz && tar xf ../oddids.fqz &&
@@ -896,13 +1346,13 @@ ok $st "an archive of one block cut off before any of its members is refused, an
 ok $? "an archive of no reads has the end member too"
 mkdir one1 && (cd one1 && tar xf ../one_nlower.fqz && tar cf ../onenoend.fqz $(tar tf ../one_nlower.fqz | grep -v '^blocks.raw$') &&
   tar cf ../onerepacked.fqz ./* && tar cf ../onetwice.fqz ./* blocks.raw &&
-  printf '\002\001\003' > blocks.raw && tar cf ../onereads.fqz ./* && listed ../onereads.fqz && printf '\002\002\002' > blocks.raw && tar cf ../oneblocks.fqz ./* && listed ../oneblocks.fqz)
+  printf '\003\001\003' > blocks.raw && tar cf ../onereads.fqz ./* && listed ../onereads.fqz && printf '\003\002\002' > blocks.raw && tar cf ../oneblocks.fqz ./* && listed ../oneblocks.fqz)
 rejects onenoend.fqz "cut short" "one block: the end member is missing"
 "$F" -d onerepacked.fqz 2> /dev/null | cmp -s - nlower.fastq; ok $? "one block: packed again with tar, the end member may come first"
 rejects onetwice.fqz "after the end of the archive" "one block: two end members"
 rejects onereads.fqz "does not hold the blocks" "one block: an end member that counts other reads"
 rejects oneblocks.fqz "does not hold the blocks" "one block: an end member that counts more blocks"
-[ "$(endraw 2 /dev/stdout | od -An -c | tr -d ' ')" = '002001002' ] && [ "$(endraw 300 /dev/stdout | od -An -b | tr -d ' ')" = '002001254002' ] &&
+[ "$(endraw 2 /dev/stdout | od -An -c | tr -d ' ')" = '003001002' ] && [ "$(endraw 300 /dev/stdout | od -An -b | tr -d ' ')" = '003001254002' ] &&
   ended one_nlower.fqz 9 onekept.fqz && cmp -s onekept.fqz one_nlower.fqz && ended onenoend.fqz 2 oneended.fqz && "$F" -d oneended.fqz 2> /dev/null | cmp -s - nlower.fastq
 ok $? "the end member made by hand for the tests is the one fqzip writes"
 # The end member names every other member, so that a member taken out of the
@@ -935,30 +1385,30 @@ rm -rf taken.d && mkdir taken.d && tar xf blocks.fqz -C taken.d && tar cf takenl
 ok $st "an archive of blocks without any one member of a sorted part or of a block is refused, and the output is removed"
 rejects takenlast.fqz "does not hold the members that its last member names: $m is missing" "blocks: a member taken out of the last block"
 # endnames <archive>: what its end member holds after the version and the two numbers.
-endnames() { tar xOf "$1" blocks.raw > end.raw && tail -c +$(($(endhead end.raw | wc -c) + 1)) end.raw | tr '\n' ' '; }
+endnames() { tar xOf "$1" blocks.raw > end.raw && tail -c +$(($(endhead end.raw | wc -c) + 1)) end.raw | sed '$d' | cut -f 1 | tr '\n' ' '; }
 [ "$(endnames mis.fqz)" = "$(members mis.fqz)" ] && endraw $(($(wc -l < mis.fastq) / 4)) /dev/stdout | cmp -s - <(endhead end.raw) &&
-  [ "$(endnames blocks.fqz)" = "$(tar tf blocks.fqz | grep -v -e '/$' -e '^blocks.raw$' | tr '\n' ' ')" ] && [ "$(od -An -tu1 -N 1 end.raw | tr -d ' ')" = 2 ]
+  [ "$(endnames blocks.fqz)" = "$(tar tf blocks.fqz | grep -v -e '/$' -e '^blocks.raw$' | tr '\n' ' ')" ] && [ "$(od -An -tu1 -N 1 end.raw | tr -d ' ')" = 3 ]
 ok $? "the end member: version 2, the blocks, the reads, then the name of every other member and a newline"
 mkdir end1 && (cd end1 && tar xf ../oddids.fqz && cp blocks.raw good &&
   tar xf ../plusname.fqz plus.zst && tar cf ../endmore.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst plus.zst blocks.raw &&
   tar cf ../endtwice.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst order.zst blocks.raw &&
   printf '\001\001\032' > blocks.raw && tar cf ../endv1.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst blocks.raw &&
-  endhead good > blocks.raw && tar cf ../endbare.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst blocks.raw &&
+  endhead good > blocks.raw && sealed blocks.raw && tar cf ../endbare.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst blocks.raw &&
   head -c -1 good > blocks.raw && tar cf ../endnonl.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst blocks.raw &&
-  { cat good; printf '\n'; } > blocks.raw && tar cf ../endempty.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst blocks.raw &&
-  { endhead good; tail -c +$(($(endhead good | wc -c) + 1)) good | tac; } > blocks.raw && tar cf ../endorder.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst blocks.raw)
+  { head -c -9 good; printf '\n'; } > blocks.raw && sealed blocks.raw && tar cf ../endempty.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst blocks.raw &&
+  { endhead good; tail -c +$(($(endhead good | wc -c) + 1)) good | sed '$d' | tac; } > blocks.raw && sealed blocks.raw && tar cf ../endorder.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst blocks.raw)
 rejects endmore.fqz "last member names: plus.zst is not one of the members" "a member that the end member does not name"
 rejects endtwice.fqz "last member names: order.zst is there more than once" "a member twice"
-rejects endv1.fqz "blocks.raw: unknown format version" "the end member of the version before, without the names, is refused"
+rejects endv1.fqz "blocks.raw: unknown format version" "the end member of an earlier version is refused"
 rejects endbare.fqz "last member names: contigmx.raw is not one of the members" "an end member that names no member"
-rejects endnonl.fqz "blocks.raw is damaged" "an end member whose last name does not end"
+rejects endnonl.fqz "blocks.raw is damaged" "an end member whose last line does not end"
 rejects endempty.fqz "blocks.raw is damaged" "an end member with an empty name"
 "$F" -d endorder.fqz 2> /dev/null | cmp -s - oddids.fastq; ok $? "the names of the end member may be in any order"
 # The ID stream says how many lines it holds, and a line without a token
 # takes no byte of it but the count of its tokens: that count is always
 # stored, a byte a line. Without it (width 0), 13 bytes asked for ten billion
 # empty lines.
-mkdir end2 && (cd end2 && tar xf ../oddids.fqz && zraw '\001\200\310\257\240\045\200\310\257\240\045\000\000' nametok.zst && tar cf ../idbomb.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst blocks.raw)
+mkdir end2 && (cd end2 && tar xf ../oddids.fqz && zraw '\001\200\310\257\240\045\200\310\257\240\045\000\000' nametok.zst && tar cf ../idbomb.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst blocks.raw && listed ../idbomb.fqz)
 (ulimit -v 3000000; rm -f x; "$F" -d idbomb.fqz -o x 2> err.txt; [ $? = 1 ] && grep -q "the lines have no token counts" err.txt && [ ! -e x ])
 ok $? "an ID stream of 13 bytes that claims ten billion empty lines is refused, without the memory for them"
 printf '@\nACGT\n+\nIIII\n@\nTTGA\n+\nIIII\n@\nGGCA\n+\nIII#\n' > noids.fastq
@@ -969,10 +1419,10 @@ st=0
 refused() { rm -f x.out; "$F" "$@" -o x.out oddids.fastq 2> err.txt; [ $? = 1 ] && grep -q -- "$want" err.txt && [ ! -e x.out ] || { st=1; echo "  not refused: $*"; }; }
 want="-l must be between 1 and 19"; refused -f fqz -l 4294967297; refused -f fqz -l 18446744073709551615; refused -f fqz -l 20; refused -f fqz -l 0
 want="-l must be between 1 and 9"; refused -f gz -l 4294967297; refused -f gz -l 10
-want="-t must be at most 1024"; refused -f fqz -t 4294967297; refused -f fqz -t 1025
+want="-p must be at most 1024"; refused -f fqz -p 4294967297; refused -f fqz -p 1025
 want="-l needs a number"; refused -f fqz -l 18446744073709551616
-"$F" -f fqz -l 19 -t 1024 -o x.out oddids.fastq 2> /dev/null && "$F" -d x.out 2> /dev/null | cmp -s - oddids.fastq || st=1
-ok $st "-l and -t: a number beyond the range is refused, also one beyond 32 bits (it was taken for its low bits)"
+"$F" -f fqz -l 19 -p 1024 -o x.out oddids.fastq 2> /dev/null && "$F" -d x.out 2> /dev/null | cmp -s - oddids.fastq || st=1
+ok $st "-l and -p: a number beyond the range is refused, also one beyond 32 bits (it was taken for its low bits)"
 mkdir bad11 && (cd bad11 && tar xf ../oddids.fqz && printf 'fqzip archive format 2\n' > fqzip && tar cf ../newformat.fqz fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst)
 rejects newformat.fqz "unknown archive format version" "an archive of a later format version"
 mkdir bad12 && (cd bad12 && tar xf ../oddids.fqz && tar cf ../nomagic.fqz nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst blocks.raw && listed ../nomagic.fqz)
@@ -1048,41 +1498,48 @@ rejects tailtwice.fqz "cut off the reads is stored more than once" "cut-off read
 badmis() { # badmis <dir> <bytes of the stream> <archive>
   mkdir "$1" && (cd "$1" && tar xf ../mis.fqz && zraw "$2" mismatch.zst && tar cf "../$3" fqzip nametok.zst contigmx.raw seqpos.zst mismatch.zst qualcm.raw order.zst blocks.raw && listed "../$3")
 }
-badmis bad35 '\002\000\000\000\000' misv2.fqz
-rejects misv2.fqz "mismatches: unknown format version" "a mismatch stream of an unknown version"
-badmis bad36 '\001\001\001\000\001\000' miscut.fqz
+badmis bad35 '\003\000\000\000\000' misv3.fqz
+rejects misv3.fqz "mismatches: unknown format version" "a mismatch stream of an unknown version"
+badmis bad35b '\001\001\001\000\001\005\001A' misv1.fqz
+rejects misv1.fqz "mismatches: unknown format version" "a mismatch stream of the version before (every place counted from the start of its read)"
+badmis bad36 '\002\001\001\000\001\000' miscut.fqz
 rejects miscut.fqz "mismatches: the stream is damaged" "a mismatch stream that is cut off"
-badmis bad37 '\001\001\003\377\377\003\001\000\001A' misread.fqz
+badmis bad37 '\002\001\003\377\377\003\001\000\001A' misread.fqz
 rejects misread.fqz "mismatches: one is for a read that is not there" "a mismatch for a read beyond the last"
-badmis bad38 '\001\001\001\000\001\074\001A' misat.fqz
+badmis bad38 '\002\001\001\000\001\074\001A' misat.fqz
 rejects misat.fqz "mismatches: one lies outside its read" "a mismatch beyond the end of its read"
-badmis bad39 '\001\001\001\000\001\005\001\n' misnl.fqz
+badmis bad39 '\002\001\001\000\001\005\001\n' misnl.fqz
 rejects misnl.fqz "mismatches: a base cannot be a line end" "a mismatch that would put a line end into a read"
 mkdir bad40 && (cd bad40 && tar xf ../mis.fqz && : > mismatch.raw && tar cf ../misempty.fqz fqzip nametok.zst contigmx.raw seqpos.zst mismatch.raw qualcm.raw order.zst blocks.raw && listed ../misempty.fqz)
 rejects misempty.fqz "mismatch.raw is empty" "an empty mismatch stream"
 mkdir bad41 && (cd bad41 && tar xf ../tags.fqz && tar xf ../mis.fqz mismatch.zst && tar cf ../misnocontigs.fqz ./* && listed ../misnocontigs.fqz)
 rejects misnocontigs.fqz "there are no contigs" "mismatches in an archive without contigs"
 # A stream made by hand is taken as it is: one base of one read becomes N.
-mkdir bad42 && (cd bad42 && tar xf ../misclean.fqz && zraw '\001\001\001\007\001\005\001N' mismatch.zst &&
+mkdir bad42 && (cd bad42 && tar xf ../misclean.fqz && zraw '\002\001\001\007\001\005\001N' mismatch.zst &&
   tar cf ../mishand.fqz fqzip nametok.zst contigmx.raw seqpos.zst mismatch.zst qualcm.raw order.zst blocks.raw && listed ../mishand.fqz)
 "$F" -d mishand.fqz 2> /dev/null > mishand.fastq
 [ "$(diff mishand.fastq misclean.fastq | grep -c '^<')" = 1 ] && [ "$(diff mishand.fastq misclean.fastq | sed -n 's/^< //p' | cut -c6)" = N ] &&
   [ "$(tr -cd N < mishand.fastq | wc -c)" = 1 ]
 ok $? "the decoder takes any mismatch stream: one made by hand changes one base of one read"
-# Two in the same read (the second has 0 as its read number step), and one
-# in the read after it.
-mkdir bad43 && (cd bad43 && tar xf ../misclean.fqz && zraw '\001\003\003\007\000\001\003\005\011\002\003NNN' mismatch.zst &&
+# Two in the same read (the second has 0 as its read number step, and its
+# place is counted from the first: 3 bases between them), and one in the
+# read after it.
+mkdir bad43 && (cd bad43 && tar xf ../misclean.fqz && zraw '\002\003\003\007\000\001\003\005\003\002\003NNN' mismatch.zst &&
   tar cf ../mishand2.fqz fqzip nametok.zst contigmx.raw seqpos.zst mismatch.zst qualcm.raw order.zst blocks.raw && listed ../mishand2.fqz)
 "$F" -d mishand2.fqz 2> /dev/null > mishand2.fastq
 [ "$(diff mishand2.fastq misclean.fastq | grep -c '^<')" = 2 ] && [ "$(tr -cd N < mishand2.fastq | wc -c)" = 3 ] &&
   [ "$(diff mishand2.fastq misclean.fastq | sed -n 's/^< //p' | grep -c '^.....N...N')" = 1 ]
 ok $? "two mismatches in one read: both bases are changed"
-mkdir bad44 && (cd bad44 && tar xf ../misclean.fqz && zraw '\001\002\002\007\000\002\011\005\002NN' mismatch.zst &&
-  tar cf ../misorder.fqz fqzip nametok.zst contigmx.raw seqpos.zst mismatch.zst qualcm.raw order.zst blocks.raw && listed ../misorder.fqz)
-rejects misorder.fqz "mismatches: those of a read are not in order" "two mismatches of a read in the wrong order"
-mkdir bad45 && (cd bad45 && tar xf ../misclean.fqz && zraw '\001\002\002\007\000\002\005\005\002NN' mismatch.zst &&
-  tar cf ../missame.fqz fqzip nametok.zst contigmx.raw seqpos.zst mismatch.zst qualcm.raw order.zst blocks.raw && listed ../missame.fqz)
-rejects missame.fqz "mismatches: those of a read are not in order" "two mismatches at the same place of a read"
+mkdir bad44 && (cd bad44 && tar xf ../misclean.fqz && zraw '\002\002\002\007\000\002\005\073\002NN' mismatch.zst &&
+  tar cf ../misfar.fqz fqzip nametok.zst contigmx.raw seqpos.zst mismatch.zst qualcm.raw order.zst blocks.raw && listed ../misfar.fqz)
+rejects misfar.fqz "mismatches: one lies outside its read" "the second mismatch of a read counted on past the end of the read"
+# A distance of 0 is the base after the mismatch before it.
+mkdir bad45 && (cd bad45 && tar xf ../misclean.fqz && zraw '\002\002\002\007\000\002\005\000\002NN' mismatch.zst &&
+  tar cf ../misnext.fqz fqzip nametok.zst contigmx.raw seqpos.zst mismatch.zst qualcm.raw order.zst blocks.raw && listed ../misnext.fqz)
+"$F" -d misnext.fqz 2> /dev/null > misnext.fastq
+[ "$(diff misnext.fastq misclean.fastq | grep -c '^<')" = 1 ] && [ "$(diff misnext.fastq misclean.fastq | sed -n 's/^< //p' | grep -c '^.....NN')" = 1 ] &&
+  [ "$(tr -cd N < misnext.fastq | wc -c)" = 2 ]
+ok $? "two mismatches of a read side by side: the second is at distance 0"
 # Archives with sorted parts.
 unpack() { mkdir "$1" && (cd "$1" && tar xf ../adapt.sorted.fqz); }
 repack() { (cd "$1" && tar cf "../$2" ./* && listed "../$2"); }
@@ -1112,13 +1569,9 @@ rejects sorteddup.fqz "sorted part" "sorted parts that name the same reads twice
 "$F" -R -o x.fastq.gz plusname.fastq 2> /dev/null; [ $? = 1 ]; ok $? "-R with .gz output"
 "$F" -r -o x.fastq plusname.fastq 2> /dev/null; [ $? = 1 ]; ok $? "-r without .fqz output"
 "$F" -r -R -o x.fqz plusname.fastq 2> /dev/null; [ $? = 1 ]; ok $? "-r together with -R"
-"$F" -1 -o x.fastq plusname.fastq 2> /dev/null; [ $? = 1 ]; ok $? "-1 without .fqz output"
-"$F" -1 -d plusname.fqz > /dev/null 2>&1; [ $? = 1 ]; ok $? "-1 with -d"
-"$F" -2 -o x.fastq plusname.fastq 2> /dev/null; [ $? = 1 ]; ok $? "-2 without .fqz output"
-"$F" -2 -d plusname.fqz > /dev/null 2>&1; [ $? = 1 ]; ok $? "-2 with -d"
-"$F" -1 -2 -o x12.fqz plusname.fastq 2> /dev/null; [ $? = 1 ] && [ ! -e x12.fqz ]; ok $? "-1 together with -2"
-"$F" -2 -o tiled.d2.fqz tiled.fastq 2> /dev/null && "$F" -o tiled.d.fqz tiled.fastq 2> /dev/null && cmp -s tiled.d2.fqz tiled.d.fqz
-ok $? "-2 is the default: the same archive with and without it"
+"$F" -F -o x.fastq plusname.fastq 2> /dev/null; [ $? = 1 ]; ok $? "-F without .fqz output"
+"$F" -F -d plusname.fqz > /dev/null 2>&1; [ $? = 1 ]; ok $? "-F with -d"
+"$F" -1 -2 -o x12.fqz plusname.fastq 2> /dev/null; [ $? = 1 ] && [ ! -e x12.fqz ]; ok $? "-1 and -2 are not the options they were: each needs a file"
 printf '@r1\nACGT\n+\nIII\n' | "$F" > /dev/null 2>&1; [ $? = 1 ]; ok $? "sequence and quality of different lengths"
 "$F" -o y.fqz plusname.fqz 2> /dev/null; [ $? = 1 ]; ok $? "a .fqz given as input without -d"
 
@@ -1164,40 +1617,40 @@ else
   # tailcm.raw is there if the reads hold adapters, mismatch.zst if some
   # differ from their contig in a base.
   [ "$(tar tf big.fqz | grep -v -e '^tailcm.raw$' -e '^mismatch.zst$' -e '^letters.zst$' -e '^blocks.raw$' | tr '\n' ' ')" = "fqzip nametok.zst contigmx.raw seqpos.zst qualcm.raw order.zst " ]; ok $? ".fqz holds the expected streams"
-  "$F" -t 1 -o big1.fqz big.fastq 2> /dev/null && cmp -s big.fqz big1.fqz; ok $? ".fqz identical with 1 thread"
-  "$F" -t 1 -o big1.fastq.gz big.fastq 2> /dev/null && cmp -s big.fastq.gz big1.fastq.gz; ok $? ".gz identical with 1 thread"
+  "$F" -p 1 -o big1.fqz big.fastq 2> /dev/null && cmp -s big.fqz big1.fqz; ok $? ".fqz identical with 1 thread"
+  "$F" -p 1 -o big1.fastq.gz big.fastq 2> /dev/null && cmp -s big.fastq.gz big1.fastq.gz; ok $? ".gz identical with 1 thread"
   gzip -1 -c big.fastq > orig.fastq.gz
   "$F" -o bigz.fqz orig.fastq.gz 2> /dev/null && cmp -s big.fqz bigz.fqz; ok $? ".fqz identical from .gz input"
   "$F" -d big.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "-d to stdout"
   "$F" -d - < big.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "-d from stdin"
   "$F" -d big.fqz -o back.fastq.gz 2> /dev/null && gzip -dc back.fastq.gz | cmp -s - big.fastq; ok $? "-d to .gz"
   "$F" -R -o bigR.fqz big.fastq 2> /dev/null && "$F" -d bigR.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "-R: .fqz round trip"
-  "$F" -R -t 1 -o bigR1.fqz big.fastq 2> /dev/null && cmp -s bigR.fqz bigR1.fqz; ok $? "-R: .fqz identical with 1 thread"
+  "$F" -R -p 1 -o bigR1.fqz big.fastq 2> /dev/null && cmp -s bigR.fqz bigR1.fqz; ok $? "-R: .fqz identical with 1 thread"
   [ "$(stat -c %s big.fqz)" -lt "$(stat -c %s bigR.fqz)" ]; ok $? "the default (both strands) is smaller than the -R .fqz"
   "$F" -R -n 3 -k 25 -o bigR3.fqz big.fastq 2> /dev/null && "$F" -d bigR3.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "-R with 3 minimums, k=25: .fqz round trip"
-  "$F" -1 -o bigone.fqz big.fastq 2> /dev/null && "$F" -d bigone.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "-1: .fqz round trip"
-  "$F" -1 -t 1 -o bigone1.fqz big.fastq 2> /dev/null && cmp -s bigone.fqz bigone1.fqz; ok $? "-1: .fqz identical with 1 thread"
-  [ "$(stat -c %s big.fqz)" -lt "$(stat -c %s bigone.fqz)" ]; ok $? "the default, with its further rounds: smaller than the -1 .fqz"
-  "$F" -1 -R -o bigoneR.fqz big.fastq 2> /dev/null && "$F" -d bigoneR.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "-1 -R: .fqz round trip"
-  "$F" -1 -R -t 1 -o bigoneR1.fqz big.fastq 2> /dev/null && cmp -s bigoneR.fqz bigoneR1.fqz; ok $? "-1 -R: .fqz identical with 1 thread"
-  [ "$(stat -c %s bigR.fqz)" -lt "$(stat -c %s bigoneR.fqz)" ]; ok $? "-R: smaller than the -1 -R .fqz"
-  "$F" -1 -R -n 3 -k 25 -o bigoneR3.fqz big.fastq 2> /dev/null && "$F" -d bigoneR3.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "-1 -R with 3 minimums, k=25: .fqz round trip"
+  "$F" -F -o bigone.fqz big.fastq 2> /dev/null && "$F" -d bigone.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "-F: .fqz round trip"
+  "$F" -F -p 1 -o bigone1.fqz big.fastq 2> /dev/null && cmp -s bigone.fqz bigone1.fqz; ok $? "-F: .fqz identical with 1 thread"
+  [ "$(stat -c %s big.fqz)" -lt "$(stat -c %s bigone.fqz)" ]; ok $? "the default, with its further rounds: smaller than the -F .fqz"
+  "$F" -F -R -o bigoneR.fqz big.fastq 2> /dev/null && "$F" -d bigoneR.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "-F -R: .fqz round trip"
+  "$F" -F -R -p 1 -o bigoneR1.fqz big.fastq 2> /dev/null && cmp -s bigoneR.fqz bigoneR1.fqz; ok $? "-F -R: .fqz identical with 1 thread"
+  [ "$(stat -c %s bigR.fqz)" -lt "$(stat -c %s bigoneR.fqz)" ]; ok $? "-R: smaller than the -F -R .fqz"
+  "$F" -F -R -n 3 -k 25 -o bigoneR3.fqz big.fastq 2> /dev/null && "$F" -d bigoneR3.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "-F -R with 3 minimums, k=25: .fqz round trip"
   # Reads of every length from 0 to 150, some shorter than k.
   head -n 400000 big.fastq | awk 'BEGIN{srand(7)} NR%4==1{n=int(rand()*151); if(rand()<0.02) n=int(rand()*25)} NR%4==2||NR%4==0{$0=substr($0,1,n)} {print}' > var.fastq
   "$F" -o var.fqz var.fastq 2> /dev/null && "$F" -d var.fqz 2> /dev/null | cmp -s - var.fastq &&
     "$F" -R -o var.R.fqz var.fastq 2> /dev/null && "$F" -d var.R.fqz 2> /dev/null | cmp -s - var.fastq &&
-    "$F" -1 -o var.one.fqz var.fastq 2> /dev/null && "$F" -d var.one.fqz 2> /dev/null | cmp -s - var.fastq &&
-    "$F" -1 -R -o var.oneR.fqz var.fastq 2> /dev/null && "$F" -d var.oneR.fqz 2> /dev/null | cmp -s - var.fastq
-  ok $? "reads of mixed lengths: .fqz, -R, -1 and -1 -R .fqz round trip"
+    "$F" -F -o var.one.fqz var.fastq 2> /dev/null && "$F" -d var.one.fqz 2> /dev/null | cmp -s - var.fastq &&
+    "$F" -F -R -o var.oneR.fqz var.fastq 2> /dev/null && "$F" -d var.oneR.fqz 2> /dev/null | cmp -s - var.fastq
+  ok $? "reads of mixed lengths: .fqz, -R, -F and -F -R .fqz round trip"
   numbered big.fastq > big.numbered
   "$F" -i -o bigi.fqz big.fastq 2> /dev/null && "$F" -d bigi.fqz 2> /dev/null | cmp -s - big.numbered; ok $? "-i: .fqz gives the input with numbers as IDs"
   "$F" -i -R -o bigiR.fqz big.fastq 2> /dev/null && "$F" -d bigiR.fqz 2> /dev/null | cmp -s - big.numbered; ok $? "-i -R: .fqz gives the input with numbers as IDs"
   "$F" -i -o bigi.plain big.fastq 2> /dev/null && [ "$(records < bigi.plain)" = "$(records < big.numbered)" ]; ok $? "-i: plain output holds the numbered records"
   "$F" -b 100M -o bigb.fqz big.fastq 2> /dev/null && "$F" -d bigb.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "blocks of 100M: .fqz round trip"
-  "$F" -b 100M -t 1 -o bigb1.fqz big.fastq 2> /dev/null && cmp -s bigb.fqz bigb1.fqz; ok $? "blocks of 100M: .fqz identical with 1 thread"
+  "$F" -b 100M -p 1 -o bigb1.fqz big.fastq 2> /dev/null && cmp -s bigb.fqz bigb1.fqz; ok $? "blocks of 100M: .fqz identical with 1 thread"
   gzip -1 -c big.fastq | "$F" -b 100M -f fqz 2> /dev/null | cmp -s - bigb.fqz; ok $? "blocks of 100M: the same archive from gzip on a pipe"
   "$F" -b 100M -R -i -o bigbRi.fqz big.fastq 2> /dev/null && "$F" -d bigbRi.fqz 2> /dev/null | cmp -s - big.numbered; ok $? "blocks of 100M with -R -i: numbers run on across blocks"
-  "$F" -b 100M -1 -R -i -o bigboneRi.fqz big.fastq 2> /dev/null && "$F" -d bigboneRi.fqz 2> /dev/null | cmp -s - big.numbered; ok $? "blocks of 100M with -1 -R -i"
+  "$F" -b 100M -F -R -i -o bigboneRi.fqz big.fastq 2> /dev/null && "$F" -d bigboneRi.fqz 2> /dev/null | cmp -s - big.numbered; ok $? "blocks of 100M with -F -R -i"
   "$F" -b 100M -o bigb.plain big.fastq 2> /dev/null && cmp -s bigb.plain big.plain; ok $? "blocks of 100M: plain output is the same text as of one block"
   "$F" -n 5 -o big5.fqz big.fastq 2> /dev/null && "$F" -d big5.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "5 minimums: .fqz round trip"
   "$F" -k 31 -l 3 -o big31.fqz big.fastq 2> /dev/null && "$F" -d big31.fqz 2> /dev/null | cmp -s - big.fastq; ok $? "k=31, level 3: .fqz round trip"
@@ -1206,7 +1659,7 @@ else
   "$F" -o short.fqz short.fastq 2> /dev/null && "$F" -d short.fqz 2> /dev/null | cmp -s - short.fastq &&
     [ "$(members short.fqz)" = "fqzip nametok.zst seqcm.raw qualcm.raw " ]
   ok $? "reads cut to 30 bases: .fqz round trip, stored by the short-read coder without an order stream"
-  "$F" -t 1 -o short1.fqz short.fastq 2> /dev/null && cmp -s short.fqz short1.fqz; ok $? "reads cut to 30 bases: .fqz identical with 1 thread"
+  "$F" -p 1 -o short1.fqz short.fastq 2> /dev/null && cmp -s short.fqz short1.fqz; ok $? "reads cut to 30 bases: .fqz identical with 1 thread"
   "$F" -b 20M -R -i -o shortb.fqz short.fastq 2> /dev/null && "$F" -d shortb.fqz 2> /dev/null | cmp -s - <(numbered short.fastq); ok $? "reads cut to 30 bases, blocks of 20M with -R -i"
   # Variable read lengths, 100000 reads.
   awk 'NR%4==1{print "@x" NR} NR%4==2{print substr($0,1,60+NR%50)} NR%4==3{print "+"} NR%4==0{print substr($0,1,60+(NR-2)%50)}' big.fastq | head -400000 > var.fastq
@@ -1215,7 +1668,7 @@ else
   tar tvf big.fqz | awk '{printf "       %-12s %d\n", $6, $3}'
   ls -l bigR.fqz | awk '{printf "  size %-14s %d  (made with -R)\n", $9, $5}'
   tar tvf bigR.fqz | awk '{printf "       %-12s %d\n", $6, $3}'
-  ls -l bigone.fqz bigoneR.fqz | awk '{printf "  size %-14s %d  (made with -1; bigoneR with -1 -R)\n", $9, $5}'
+  ls -l bigone.fqz bigoneR.fqz | awk '{printf "  size %-14s %d  (made with -F; bigoneR with -F -R)\n", $9, $5}'
   ls -l bigb.fqz | awk '{printf "  size %-14s %d  (made with -b 100M)\n", $9, $5}'
   ls -l bigi.fqz bigiR.fqz | awk '{printf "  size %-14s %d  (made with -i; bigiR with -i -R)\n", $9, $5}'
 fi

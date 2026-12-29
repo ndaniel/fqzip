@@ -1,5 +1,6 @@
-// This code was written by Claude (Anthropic). The project was directed by Daniel Nicorici.
 // The compression method was designed by Daniel Nicorici.
+// The code was written primarily by Claude (Anthropic) and Gemini (Google).
+// The project was directed by Daniel Nicorici.
 // Copyright (c) 2026 Daniel Nicorici <Daniel.Nicorici@gmail.com>
 
 //! Fast, cache-optimized context-model and match coder for DNA contigs.
@@ -496,9 +497,13 @@ fn run_block<C: Coder>(b: &mut [u8], coder: &mut C) {
             if since >= MATCH + AHEAD {
                 let p = i - AHEAD;
                 let (slot, tag) = slots[i & 3];
+                // The entry is looked at only where a match may start; while
+                // one is followed it is not loaded (`!tag` is the entry of no
+                // place). Too small to measure alone: see `ask_for` in
+                // main.rs for what it gives with two other small things.
                 // SAFETY: `slot < places.len()`.
-                let entry = unsafe { *places.get_unchecked(slot) };
-                if (!live || streak < MATCH + AHEAD) && (entry & TAG) == tag {
+                let entry = if !live || streak < MATCH + AHEAD { unsafe { *places.get_unchecked(slot) } } else { !tag };
+                if (entry & TAG) == tag {
                     let q = (entry & !TAG) as usize;
                     // `q < p` always holds because only earlier indices were written into `places`.
                     // Ensure `q + AHEAD < n` for `no_first_5(q)` (since `q < p = i - AHEAD`, `q + AHEAD < i < n`).
@@ -918,6 +923,11 @@ static BLOCK_SET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// Have `encode` work with blocks of this many bytes of text.
 pub fn set_block(block: usize) {
     BLOCK_SET.store(block, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bytes of text in a block that `encode` works with.
+pub fn block() -> usize {
+    BLOCK_SET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Encode the contigs: `text` holds them one per line, each with its '\n'.
